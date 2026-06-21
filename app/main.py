@@ -61,21 +61,21 @@ def _require_auth_json(request: Request):
 async def login_form(request: Request):
     if _authed(request):
         return RedirectResponse("/", status_code=303)
-    return templates.TemplateResponse("login.html", {"request": request, "error": None})
+    return templates.TemplateResponse(request, "login.html", {"error": None})
 
 
 @app.post("/login", response_class=HTMLResponse)
 async def login_submit(request: Request, password: str = Form("")):
     if not config.app_password:
         return templates.TemplateResponse(
+            request,
             "login.html",
-            {"request": request,
-             "error": "No APP_PASSWORD is configured on the server. Set it in .env and restart."},
+            {"error": "No APP_PASSWORD is configured on the server. Set it in .env and restart."},
             status_code=500,
         )
     if not auth.check_password(password, config.app_password):
         return templates.TemplateResponse(
-            "login.html", {"request": request, "error": "Incorrect password."}, status_code=401
+            request, "login.html", {"error": "Incorrect password."}, status_code=401
         )
     token = auth.make_session_token(config.session_secret)
     resp = RedirectResponse("/", status_code=303)
@@ -104,8 +104,7 @@ async def index(request: Request):
     await manager.connect()
     errors = config.validation_errors()
 
-    return templates.TemplateResponse("index.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "index.html", {
         "connected": manager.connected,
         "connection_error": manager.connection_error,
         "config_errors": errors,
