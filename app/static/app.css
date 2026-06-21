@@ -153,7 +153,7 @@ button, input { font-family: inherit; }
 /* ============================================================
    App shell
    ============================================================ */
-#app { min-height: 100dvh; display: flex; flex-direction: column; }
+#app { height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
 
 .topbar {
   display: flex;
@@ -165,6 +165,7 @@ button, input { font-family: inherit; }
   position: sticky;
   top: 0;
   z-index: 20;
+  flex: none;
 }
 .topbar__brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
 .brand-mark {
@@ -230,12 +231,14 @@ button, input { font-family: inherit; }
 
 /* ── Workspace grid ─────────────────────────────────────── */
 .workspace {
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
   display: grid;
   grid-template-columns: minmax(300px, 380px) 1fr;
+  grid-template-rows: minmax(0, 1fr);
   gap: 16px;
   padding: 16px 18px 18px;
-  min-height: 0;
+  overflow: hidden;
 }
 .panel {
   background: var(--panel);
@@ -245,6 +248,7 @@ button, input { font-family: inherit; }
   display: flex;
   flex-direction: column;
   min-height: 0;
+  overflow: hidden;
 }
 
 /* Media panel */
@@ -309,16 +313,16 @@ button, input { font-family: inherit; }
 
 /* Work panel */
 .work-panel { gap: 14px; }
-.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; flex: none; }
 .actions__spacer { flex: 1; }
 
-.results { display: flex; flex-direction: column; gap: 9px; min-height: 0; flex: 1; }
-.results__head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.results { display: flex; flex-direction: column; gap: 9px; min-height: 0; flex: 3 1 0; }
+.results__head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; flex: none; }
 .results__title { margin: 0; font-size: 14px; font-weight: 700; letter-spacing: .01em; }
 .results__meta { display: flex; align-items: center; gap: 14px; }
 
 .broken-list {
-  flex: 1; min-height: 130px; overflow: auto;
+  flex: 1 1 auto; min-height: 0; overflow: auto;
   background: var(--bg-inset); border: 1px solid var(--border); border-radius: 8px;
 }
 .broken-row {
@@ -331,9 +335,11 @@ button, input { font-family: inherit; }
 .broken-row__label { font-size: 12.5px; color: var(--accent); font-weight: 600; }
 .broken-row__path { font-family: var(--mono); font-size: 12px; color: var(--text-dim); word-break: break-all; }
 
-/* Log */
-.logwrap { display: flex; flex-direction: column; gap: 7px; min-height: 0; }
-.logwrap__head { display: flex; align-items: center; justify-content: space-between; }
+/* Results and log split the work panel's free height proportionally (3:2),
+   both with min-height:0 so they shrink to fit and scroll internally. This
+   keeps the activity log always on screen no matter how long either list is. */
+.logwrap { display: flex; flex-direction: column; gap: 7px; min-height: 0; flex: 2 1 0; }
+.logwrap__head { display: flex; align-items: center; justify-content: space-between; flex: none; }
 .logwrap__title { font-size: 14px; font-weight: 700; }
 .job-state { font-size: 12px; font-weight: 600; padding: 3px 9px; border-radius: 999px; }
 .job-state--idle    { background: var(--panel-2); color: var(--text-mute); }
@@ -341,7 +347,7 @@ button, input { font-family: inherit; }
 .job-state--done    { background: rgba(63,185,80,.16); color: var(--ok); }
 
 .activity-log {
-  height: 230px; overflow-y: auto;
+  flex: 1 1 auto; min-height: 0; overflow-y: auto;
   background: var(--bg-inset); border: 1px solid var(--border); border-radius: 8px;
   padding: 10px 12px;
   font-family: var(--mono); font-size: 12.5px; line-height: 1.6;
@@ -384,10 +390,17 @@ button, input { font-family: inherit; }
    Responsive — single column, large touch targets on mobile
    ============================================================ */
 @media (max-width: 860px) {
-  .workspace { grid-template-columns: 1fr; padding: 12px; gap: 12px; }
+  /* On mobile, revert to natural page scrolling: release the viewport-height
+     clamp so the single column stacks and the whole page scrolls. */
+  #app { height: auto; min-height: 100dvh; overflow: visible; }
+  .workspace { grid-template-columns: 1fr; grid-template-rows: none; padding: 12px; gap: 12px; height: auto; overflow: visible; }
+  .panel { overflow: visible; }
+  .results { flex: none; min-height: 0; }
+  .logwrap { flex: none; min-height: 0; }
   .media-list { min-height: 220px; max-height: 42vh; }
+  .broken-list { max-height: 50vh; }
+  .activity-log { height: 240px; flex: none; min-height: 0; }
   .brand-host { max-width: 140px; }
-  .activity-log { height: 200px; }
   .btn { padding: 11px 15px; }          /* larger tap targets */
   .seg__btn { padding: 11px; }
   .media-row { padding: 12px 10px; }     /* easier to tap */
