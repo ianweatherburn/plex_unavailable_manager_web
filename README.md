@@ -26,6 +26,16 @@ unchanged. Only the interface layer was rebuilt for the browser.
    only the purged season(s) of a show), then trigger that item's search so it
    re-downloads.
 
+### Automatic mode
+
+The **Automatic?** toggle in the actions bar chains all three steps. With it on,
+the main button becomes "Run automatic" and performs Scan → Purge → Search ARR
+in sequence after a single confirmation. It respects the dry-run switch: in
+dry-run it scans and reports what would be purged, then stops (no deletion, no
+search). With dry-run off it asks once, then runs all three unattended. The
+chain stops early and explains why if the scan finds nothing, the purge removes
+nothing, or no Radarr/Sonarr match is found.
+
 Long operations stream their progress live to the browser over Server-Sent
 Events, so you see the same running log the TUI showed.
 

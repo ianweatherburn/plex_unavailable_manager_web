@@ -9,9 +9,21 @@
   <!-- ── Header ─────────────────────────────────────────────── -->
   <header class="topbar">
     <div class="topbar__brand">
-      <span class="brand-mark">PUM</span>
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" focusable="false">
+          <rect x="13" y="9" width="38" height="46" rx="5" fill="none" stroke="currentColor" stroke-width="4"/>
+          <rect x="8.5" y="15" width="5" height="5.5" rx="1.5" fill="currentColor"/>
+          <rect x="8.5" y="29.25" width="5" height="5.5" rx="1.5" fill="currentColor"/>
+          <rect x="8.5" y="43.5" width="5" height="5.5" rx="1.5" fill="currentColor"/>
+          <rect x="50.5" y="15" width="5" height="5.5" rx="1.5" fill="currentColor"/>
+          <rect x="50.5" y="29.25" width="5" height="5.5" rx="1.5" fill="currentColor"/>
+          <rect x="50.5" y="43.5" width="5" height="5.5" rx="1.5" fill="currentColor"/>
+          <path d="M11 32 L22 28 L30 34 L38 28 L46 34 L53 30" fill="none" stroke="var(--bg-raised)" stroke-width="8" stroke-linejoin="round" stroke-linecap="round"/>
+          <path d="M11 32 L22 28 L30 34 L38 28 L46 34 L53 30" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+        </svg>
+      </span>
       <div class="brand-text">
-        <span class="brand-title">Unavailable Manager</span>
+        <span class="brand-title">Plex Unavailable Manager</span>
         <span class="brand-host">{{ plex_url }}</span>
       </div>
     </div>
@@ -93,6 +105,11 @@
         {% endif %}
         <button id="btn-cancel" class="btn btn--ghost" disabled>Cancel</button>
         <div class="actions__spacer"></div>
+        <label class="auto-toggle" title="When on, the Scan button runs all three steps in sequence: scan, purge, then search ARR.">
+          <input type="checkbox" id="auto-toggle" />
+          <span class="auto-toggle__track"><span class="auto-toggle__thumb"></span></span>
+          <span class="auto-toggle__label">Automatic?</span>
+        </label>
         <button id="btn-clear-log" class="btn btn--ghost btn--sm">Clear log</button>
       </div>
 

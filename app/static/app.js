@@ -23,6 +23,7 @@
     brokenSelected: new Set(),    // selected part_ids in results
     busy: false,
     dryRun: DEFAULT_DRY,
+    auto: false,
     pendingArr: 0,
     currentEventSource: null,
   };
@@ -53,6 +54,7 @@
     connText: document.getElementById("conn-text"),
     dryToggle: document.getElementById("dry-run-toggle"),
     dryLabel: document.getElementById("dry-run-label"),
+    autoToggle: document.getElementById("auto-toggle"),
     modalBackdrop: document.getElementById("modal-backdrop"),
     modalTitle: document.getElementById("modal-title"),
     modalBody: document.getElementById("modal-body"),
@@ -279,40 +281,66 @@
   }
 
   // ── SSE plumbing ────────────────────────────────────────
+  // Returns a Promise that resolves with a map of the result events seen
+  // (e.g. {scan: {...}} or {purge: {...}}) once the job emits `done`.
   function streamJob(jobId, onResult) {
-    if (state.currentEventSource) { state.currentEventSource.close(); }
-    const es = new EventSource(`/api/events/${jobId}`);
-    state.currentEventSource = es;
+    return new Promise((resolve) => {
+      if (state.currentEventSource) { state.currentEventSource.close(); }
+      const es = new EventSource(`/api/events/${jobId}`);
+      state.currentEventSource = es;
+      const results = {};
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        es.close();
+        state.currentEventSource = null;
+        resolve(results);
+      };
 
-    es.addEventListener("log", (e) => logLine(e.data));
-    es.addEventListener("scan_result", (e) => onResult && onResult("scan", JSON.parse(e.data)));
-    es.addEventListener("purge_result", (e) => onResult && onResult("purge", JSON.parse(e.data)));
-    es.addEventListener("arr_search_result", (e) => onResult && onResult("arr", JSON.parse(e.data)));
-    es.addEventListener("done", () => {
-      es.close();
-      state.currentEventSource = null;
-      setBusy(false);
-      setJobState("done");
+      es.addEventListener("log", (e) => logLine(e.data));
+      const handle = (kind, e) => {
+        const data = JSON.parse(e.data);
+        results[kind] = data;
+        if (onResult) onResult(kind, data);
+      };
+      es.addEventListener("scan_result", (e) => handle("scan", e));
+      es.addEventListener("purge_result", (e) => handle("purge", e));
+      es.addEventListener("arr_search_result", (e) => handle("arr", e));
+      es.addEventListener("done", finish);
+      es.onerror = () => {
+        // Stream closed (often right after 'done'); only note it if still running.
+        if (!settled && state.busy) { logLine("[WARN] Event stream interrupted."); }
+        finish();
+      };
     });
-    es.onerror = () => {
-      // Stream closed (often right after 'done'); only treat as error if still busy.
-      if (state.busy) { logLine("[WARN] Event stream interrupted."); }
-      es.close();
-      state.currentEventSource = null;
-      setBusy(false);
-    };
   }
 
   // ── Scan ────────────────────────────────────────────────
+  // Core scan runner (no confirmation). Returns the scan result or null on error.
+  async function runScan() {
+    const payload = buildScanPayload();
+    setBusy(true); setJobState("running");
+    clearResults();
+    const { data } = await api("/api/scan", payload);
+    if (!data.ok) { setBusy(false); setJobState("idle"); logLine(`[ERROR] ${data.error}`); return null; }
+    const results = await streamJob(data.job_id, (kind, result) => {
+      if (kind === "scan") { state.broken = result.broken_files || []; renderBroken(); }
+    });
+    setBusy(false); setJobState("done");
+    return results.scan || { broken_files: state.broken };
+  }
+
   async function doScan() {
+    // When Automatic is on, the scan button runs the full chain instead.
+    if (state.auto) return doAutomatic();
+
     const hasSelection = state.allSelected || state.selected.size > 0;
     if (!hasSelection) {
       logLine(`[ERROR] Select at least one ${isMovies() ? "movie" : "show"} first.`);
       return;
     }
-    const payload = buildScanPayload();
     const count = state.allSelected ? visibleItems().length : state.selected.size;
-
     const proceed = count > 1
       ? await confirmModal(
           "Scan multiple items?",
@@ -321,17 +349,29 @@
           "Start scan")
       : true;
     if (!proceed) { logLine("[CANCELLED] Scan cancelled."); return; }
-
-    setBusy(true); setJobState("running");
-    clearResults();
-    const { data } = await api("/api/scan", payload);
-    if (!data.ok) { setBusy(false); setJobState("idle"); logLine(`[ERROR] ${data.error}`); return; }
-    streamJob(data.job_id, (kind, result) => {
-      if (kind === "scan") { state.broken = result.broken_files || []; renderBroken(); }
-    });
+    await runScan();
   }
 
   // ── Purge ───────────────────────────────────────────────
+  // Core purge runner (no confirmation). Returns the purge result or null.
+  async function runPurge(partIds, dry) {
+    setBusy(true); setJobState("running");
+    const { data } = await api("/api/purge", { part_ids: partIds, dry_run: dry });
+    if (!data.ok) { setBusy(false); setJobState("idle"); logLine(`[ERROR] ${data.error}`); return null; }
+    const results = await streamJob(data.job_id, (kind, result) => {
+      if (kind === "purge" && !result.dry_run) {
+        const removed = new Set(result.removed || []);
+        state.broken = state.broken.filter((b) => !removed.has(b.part_id));
+        state.brokenSelected.clear();
+        renderBroken();
+        state.pendingArr = result.pending_arr_search || 0;
+        updateArrBtn();
+      }
+    });
+    setBusy(false); setJobState("done");
+    return results.purge || null;
+  }
+
   async function doPurge() {
     if (state.broken.length === 0) { logLine("No broken files to purge."); return; }
     const selectedIds = [...state.brokenSelected];
@@ -346,33 +386,79 @@
         : `This permanently deletes ${targetCount} file(s) from disk and removes them from Plex. This cannot be undone.`,
       dry ? "Run dry-run" : `Delete ${targetCount}`);
     if (!proceed) { logLine("[CANCELLED] Purge cancelled."); return; }
-
-    setBusy(true); setJobState("running");
-    const { data } = await api("/api/purge", { part_ids: partIds, dry_run: dry });
-    if (!data.ok) { setBusy(false); setJobState("idle"); logLine(`[ERROR] ${data.error}`); return; }
-    streamJob(data.job_id, (kind, result) => {
-      if (kind === "purge") {
-        if (!result.dry_run) {
-          const removed = new Set(result.removed || []);
-          state.broken = state.broken.filter((b) => !removed.has(b.part_id));
-          state.brokenSelected.clear();
-          renderBroken();
-          state.pendingArr = result.pending_arr_search || 0;
-          updateArrBtn();
-        }
-      }
-    });
+    await runPurge(partIds, dry);
   }
 
   // ── ARR search ──────────────────────────────────────────
-  async function doArrSearch() {
-    if (state.pendingArr === 0) { logLine("[ARR-SEARCH] Nothing to search for."); return; }
+  async function runArrSearch() {
     setBusy(true); setJobState("running");
     const { data } = await api("/api/arr-search");
-    if (!data.ok) { setBusy(false); setJobState("idle"); logLine(`[ERROR] ${data.error}`); return; }
-    streamJob(data.job_id, (kind, result) => {
+    if (!data.ok) { setBusy(false); setJobState("idle"); logLine(`[ERROR] ${data.error}`); return null; }
+    const results = await streamJob(data.job_id, (kind, result) => {
       if (kind === "arr") { state.pendingArr = result.pending_arr_search || 0; updateArrBtn(); }
     });
+    setBusy(false); setJobState("done");
+    return results.arr || null;
+  }
+
+  async function doArrSearch() {
+    if (state.pendingArr === 0) { logLine("[ARR-SEARCH] Nothing to search for."); return; }
+    await runArrSearch();
+  }
+
+  // ── Automatic chain: Scan -> Purge -> Search ARR ────────
+  async function doAutomatic() {
+    const hasSelection = state.allSelected || state.selected.size > 0;
+    if (!hasSelection) {
+      logLine(`[ERROR] Select at least one ${isMovies() ? "movie" : "show"} first.`);
+      return;
+    }
+    const count = state.allSelected ? visibleItems().length : state.selected.size;
+    const dry = state.dryRun;
+
+    // One upfront confirmation, then run all steps unattended.
+    const body = dry
+      ? `Automatic (dry run): scan ${count} ${isMovies() ? "movie(s)" : "show(s)"}, then report what would be purged. ` +
+        `Nothing is deleted and no ARR search runs in dry-run mode.`
+      : `Automatic: scan ${count} ${isMovies() ? "movie(s)" : "show(s)"}, then DELETE every broken file found and ` +
+        `remove it from Plex, then trigger Radarr/Sonarr monitoring + search. This runs with no further prompts ` +
+        `and cannot be undone.`;
+    const proceed = await confirmModal(
+      dry ? "Run automatic (dry run)?" : "Run automatic sequence?",
+      body,
+      dry ? "Run dry-run" : "Run all 3 steps");
+    if (!proceed) { logLine("[CANCELLED] Automatic run cancelled."); return; }
+
+    logLine(`>> AUTOMATIC: starting (${dry ? "DRY-RUN" : "LIVE"}).`);
+
+    // Step 1: scan
+    const scanRes = await runScan();
+    if (!scanRes) { logLine("[ERROR] Automatic stopped: scan failed."); return; }
+    const found = (scanRes.broken_files || state.broken || []).length;
+    if (found === 0) {
+      logLine(">> AUTOMATIC: no broken files found. Nothing to purge. Done.");
+      return;
+    }
+
+    // Step 2: purge everything found (null = all)
+    const purgeRes = await runPurge(null, dry);
+    if (!purgeRes) { logLine("[ERROR] Automatic stopped: purge failed."); return; }
+    if (dry || purgeRes.dry_run) {
+      logLine(">> AUTOMATIC: dry-run complete. No files deleted, no ARR search performed.");
+      return;
+    }
+
+    // Step 3: ARR monitor + search (only if there is something to search)
+    if (SEARCH_MODE === "off") {
+      logLine(">> AUTOMATIC: ARR search is disabled (SEARCH_AFTER_PURGE_MODE=off). Done.");
+      return;
+    }
+    if ((state.pendingArr || 0) === 0) {
+      logLine(">> AUTOMATIC: nothing matched in Radarr/Sonarr to search. Done.");
+      return;
+    }
+    await runArrSearch();
+    logLine(">> AUTOMATIC: sequence complete.");
   }
 
   // ── Cancel ──────────────────────────────────────────────
@@ -437,9 +523,24 @@
   function applyDryRun() {
     el.dryToggle.checked = state.dryRun;
     el.dryLabel.textContent = state.dryRun ? "Dry run ON" : "Dry run";
+    updateScanBtnLabel();
     el.btnPurge.textContent = state.dryRun ? "Purge (dry run)" : "Purge broken files";
   }
   el.dryToggle.addEventListener("change", () => { state.dryRun = el.dryToggle.checked; applyDryRun(); });
+
+  // ── Automatic toggle ────────────────────────────────────
+  function updateScanBtnLabel() {
+    if (state.auto) {
+      el.btnScan.textContent = state.dryRun ? "Run automatic (dry run)" : "Run automatic";
+    } else {
+      el.btnScan.textContent = "Scan for broken files";
+    }
+  }
+  function applyAuto() {
+    el.autoToggle.checked = state.auto;
+    updateScanBtnLabel();
+  }
+  el.autoToggle.addEventListener("change", () => { state.auto = el.autoToggle.checked; applyAuto(); });
 
   // ── Confirm modal ───────────────────────────────────────
   function confirmModal(title, body, confirmLabel) {
@@ -495,6 +596,7 @@
 
   state.dryRun = DEFAULT_DRY;
   applyDryRun();
+  applyAuto();
   setMediaType(DEFAULT_TYPE);
   setJobState("idle");
   refreshStatus();
