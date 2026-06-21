@@ -1,0 +1,259 @@
+"""FastAPI application for Plex Unavailable Manager (web edition).
+
+Routes
+------
+GET  /                      -> main UI (requires auth)
+GET  /login, POST /login    -> password gate
+POST /logout
+POST /api/libraries         -> load+cache movie/show list
+POST /api/seasons           -> seasons for a show
+POST /api/scan              -> start a scan job   -> {job_id}
+POST /api/purge             -> start a purge job  -> {job_id}
+POST /api/arr-search        -> start an ARR search job -> {job_id}
+POST /api/cancel            -> request cancel of the active job
+GET  /api/status            -> connection + busy + pending-arr snapshot
+GET  /api/events/{job_id}   -> SSE stream of log/result/done events
+
+Progress streaming is Server-Sent Events. Each job owns an asyncio.Queue that
+core logic feeds via ``log_callback``; the SSE endpoint drains it.
+"""
+
+import json
+import asyncio
+from pathlib import Path
+
+from fastapi import FastAPI, Request, Form, Body
+from fastapi.responses import (
+    HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse, Response,
+)
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+from core.config import Config
+from app.job_manager import JobManager
+from app import auth
+
+BASE_DIR = Path(__file__).resolve().parent
+
+config = Config()
+manager = JobManager(config)
+
+app = FastAPI(title="Plex Unavailable Manager", docs_url=None, redoc_url=None)
+app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
+templates = Jinja2Templates(directory=BASE_DIR / "templates")
+
+
+# ── Auth helpers ──────────────────────────────────────────────────────
+
+def _authed(request: Request) -> bool:
+    return auth.is_authenticated(request, config.session_secret)
+
+
+def _require_auth_json(request: Request):
+    if not _authed(request):
+        return JSONResponse({"ok": False, "error": "Not authenticated."}, status_code=401)
+    return None
+
+
+# ── Auth routes ───────────────────────────────────────────────────────
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_form(request: Request):
+    if _authed(request):
+        return RedirectResponse("/", status_code=303)
+    return templates.TemplateResponse("login.html", {"request": request, "error": None})
+
+
+@app.post("/login", response_class=HTMLResponse)
+async def login_submit(request: Request, password: str = Form("")):
+    if not config.app_password:
+        return templates.TemplateResponse(
+            "login.html",
+            {"request": request,
+             "error": "No APP_PASSWORD is configured on the server. Set it in .env and restart."},
+            status_code=500,
+        )
+    if not auth.check_password(password, config.app_password):
+        return templates.TemplateResponse(
+            "login.html", {"request": request, "error": "Incorrect password."}, status_code=401
+        )
+    token = auth.make_session_token(config.session_secret)
+    resp = RedirectResponse("/", status_code=303)
+    resp.set_cookie(
+        auth.COOKIE_NAME, token,
+        httponly=True, samesite="lax", max_age=auth.SESSION_TTL_SECONDS,
+    )
+    return resp
+
+
+@app.post("/logout")
+async def logout():
+    resp = RedirectResponse("/login", status_code=303)
+    resp.delete_cookie(auth.COOKIE_NAME)
+    return resp
+
+
+# ── Main page ─────────────────────────────────────────────────────────
+
+@app.get("/", response_class=HTMLResponse)
+async def index(request: Request):
+    if not _authed(request):
+        return RedirectResponse("/login", status_code=303)
+
+    # Attempt a connection so the UI can show status immediately.
+    await manager.connect()
+    errors = config.validation_errors()
+
+    return templates.TemplateResponse("index.html", {
+        "request": request,
+        "connected": manager.connected,
+        "connection_error": manager.connection_error,
+        "config_errors": errors,
+        "default_type": config.default_type,
+        "default_dry_run": config.default_dry_run,
+        "search_mode": config.search_after_purge_mode,
+        "plex_url": config.plex_url,
+    })
+
+
+# ── Status ────────────────────────────────────────────────────────────
+
+@app.get("/api/status")
+async def status(request: Request):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    return {
+        "ok": True,
+        "connected": manager.connected,
+        "connection_error": manager.connection_error,
+        "busy": manager.is_busy(),
+        "pending_arr_search": manager.pending_arr_count(),
+    }
+
+
+# ── Libraries / seasons ───────────────────────────────────────────────
+
+@app.post("/api/libraries")
+async def libraries(request: Request, payload: dict = Body(...)):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    media_type = payload.get("media_type")
+    if media_type not in ("movie", "show"):
+        return JSONResponse({"ok": False, "error": "media_type must be 'movie' or 'show'."}, status_code=400)
+    result = await manager.load_libraries(media_type)
+    return JSONResponse(result, status_code=200 if result.get("ok") else 502)
+
+
+@app.post("/api/seasons")
+async def seasons(request: Request, payload: dict = Body(...)):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    show_id = payload.get("show_id")
+    if not show_id:
+        return JSONResponse({"ok": False, "error": "show_id is required."}, status_code=400)
+    result = await manager.get_seasons(show_id)
+    return JSONResponse(result, status_code=200 if result.get("ok") else 502)
+
+
+# ── Operations ────────────────────────────────────────────────────────
+
+@app.post("/api/scan")
+async def scan(request: Request, payload: dict = Body(...)):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    media_type = payload.get("media_type")
+    if media_type not in ("movie", "show"):
+        return JSONResponse({"ok": False, "error": "media_type must be 'movie' or 'show'."}, status_code=400)
+    selection = {
+        "mode": payload.get("mode", "items"),
+        "item_ids": payload.get("item_ids", []),
+        "season_id": payload.get("season_id", "all"),
+    }
+    result = await manager.start_scan(media_type, selection)
+    return JSONResponse(result, status_code=200 if result.get("ok") else 409)
+
+
+@app.post("/api/purge")
+async def purge(request: Request, payload: dict = Body(...)):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    part_ids = payload.get("part_ids")  # None => purge all from last scan
+    dry_run = payload.get("dry_run")    # None => use config default
+    result = await manager.start_purge(part_ids, dry_run)
+    return JSONResponse(result, status_code=200 if result.get("ok") else 409)
+
+
+@app.post("/api/arr-search")
+async def arr_search(request: Request):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    result = await manager.start_arr_search()
+    return JSONResponse(result, status_code=200 if result.get("ok") else 409)
+
+
+@app.post("/api/cancel")
+async def cancel(request: Request):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    job = manager._active_job
+    if job and not job.done:
+        job.cancelled = True
+        return {"ok": True}
+    return {"ok": False, "error": "No active job to cancel."}
+
+
+# ── SSE event stream ──────────────────────────────────────────────────
+
+@app.get("/api/events/{job_id}")
+async def events(request: Request, job_id: str):
+    if not _authed(request):
+        return JSONResponse({"ok": False, "error": "Not authenticated."}, status_code=401)
+
+    job = manager.get_job(job_id)
+    if not job:
+        return JSONResponse({"ok": False, "error": "Unknown job id."}, status_code=404)
+
+    async def event_stream():
+        # Replay nothing; stream live. Heartbeats keep proxies from closing idle.
+        while True:
+            if await request.is_disconnected():
+                break
+            try:
+                msg = await asyncio.wait_for(job.queue.get(), timeout=15)
+            except asyncio.TimeoutError:
+                # SSE comment as heartbeat
+                yield ": keep-alive\n\n"
+                continue
+
+            event = msg.get("event", "message")
+            data = msg.get("data", "")
+            payload = data if isinstance(data, str) else json.dumps(data)
+            # SSE frames: split multi-line data safely.
+            yield f"event: {event}\n"
+            for line in str(payload).splitlines() or [""]:
+                yield f"data: {line}\n"
+            yield "\n"
+
+            if event == "done":
+                break
+
+    headers = {
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",  # disable nginx buffering if proxied
+    }
+    return StreamingResponse(event_stream(), media_type="text/event-stream", headers=headers)
+
+
+# ── Health ────────────────────────────────────────────────────────────
+
+@app.get("/healthz")
+async def healthz():
+    return Response("ok", media_type="text/plain")

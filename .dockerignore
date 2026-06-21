@@ -1,0 +1,16 @@
+# Keep the build context small and avoid leaking secrets into the image
+.git
+.gitignore
+.env
+*.env
+!.env.example
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.vscode/
+.idea/
+.DS_Store
+README.md
+LICENSE
+*.md

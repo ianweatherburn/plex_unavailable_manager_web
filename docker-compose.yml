@@ -1,0 +1,45 @@
+# Plex Unavailable Manager — web edition
+#
+# IMPORTANT: media volume paths.
+# The purge step deletes files with os.remove() using the EXACT paths Plex
+# reports. The container must therefore see your media at the SAME absolute
+# paths Plex uses. Edit the `volumes` mapping below so that the container path
+# (right of the colon) matches what Plex reports, and the host path (left of
+# the colon) points at that same media on this server.
+#
+# Example: if Plex reports files under /data/media/Movies/...,
+#   - mount your host media dir to /data/media in the container
+#   - i.e.  /mnt/storage/media:/data/media
+#
+# If the paths don't match, purge will report "path already gone" and will not
+# remove the broken files/symlinks.
+
+services:
+  plex-unavailable-manager:
+    build:
+      context: .
+      args:
+        # Match these to the UID/GID that OWNS your media files on the host,
+        # so the container can read and delete them.
+        PUID: ${PUID:-1000}
+        PGID: ${PGID:-1000}
+    image: plex-unavailable-manager-web:latest
+    container_name: plex-unavailable-manager
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${PORT:-8080}:8080"
+    volumes:
+      # ── EDIT THIS ──────────────────────────────────────────────────────
+      # host_media_path : container_path_matching_plex
+      - "${MEDIA_HOST_PATH:-/mnt/storage/media}:${MEDIA_CONTAINER_PATH:-/data/media}"
+      # Add more lines if your media spans multiple roots, e.g.:
+      # - "/mnt/storage/movies4k:/data/movies4k"
+      # ───────────────────────────────────────────────────────────────────
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

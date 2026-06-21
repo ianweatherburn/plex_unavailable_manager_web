@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Sign in · Plex Unavailable Manager{% endblock %}
+{% block body %}
+<main class="login-shell">
+  <form class="login-card" method="post" action="/login" autocomplete="off">
+    <div class="login-mark" aria-hidden="true">
+      <span class="login-mark__glyph">PUM</span>
+    </div>
+    <h1 class="login-title">Plex Unavailable Manager</h1>
+    <p class="login-sub">Enter the access password to continue.</p>
+
+    {% if error %}
+    <div class="alert alert--error" role="alert">{{ error }}</div>
+    {% endif %}
+
+    <label class="field">
+      <span class="field__label">Password</span>
+      <input class="field__input" type="password" name="password" required autofocus
+             placeholder="Password" />
+    </label>
+
+    <button class="btn btn--primary btn--block" type="submit">Sign in</button>
+
+    <p class="login-foot">This tool deletes files. Keep it on your LAN.</p>
+  </form>
+</main>
+{% endblock %}

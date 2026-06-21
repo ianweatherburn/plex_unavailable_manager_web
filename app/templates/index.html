@@ -1,0 +1,139 @@
+{% extends "base.html" %}
+{% block title %}Plex Unavailable Manager{% endblock %}
+{% block body %}
+<div id="app"
+     data-default-type="{{ default_type }}"
+     data-default-dry-run="{{ 'true' if default_dry_run else 'false' }}"
+     data-search-mode="{{ search_mode }}">
+
+  <!-- ── Header ─────────────────────────────────────────────── -->
+  <header class="topbar">
+    <div class="topbar__brand">
+      <span class="brand-mark">PUM</span>
+      <div class="brand-text">
+        <span class="brand-title">Unavailable Manager</span>
+        <span class="brand-host">{{ plex_url }}</span>
+      </div>
+    </div>
+
+    <div class="topbar__status">
+      <span id="conn-pill" class="pill {{ 'pill--ok' if connected else 'pill--bad' }}">
+        <span class="pill__dot"></span>
+        <span id="conn-text">{{ 'Connected' if connected else 'Disconnected' }}</span>
+      </span>
+    </div>
+
+    <div class="topbar__controls">
+      <label class="dryrun" title="When on, no files are deleted and no Plex/ARR changes are made.">
+        <input type="checkbox" id="dry-run-toggle" />
+        <span class="dryrun__track"><span class="dryrun__thumb"></span></span>
+        <span class="dryrun__label" id="dry-run-label">Dry run</span>
+      </label>
+      <form method="post" action="/logout" class="logout-form">
+        <button class="btn btn--ghost btn--sm" type="submit">Sign out</button>
+      </form>
+    </div>
+  </header>
+
+  {% if config_errors %}
+  <div class="alert alert--warn banner" role="alert">
+    <strong>Configuration needs attention:</strong>
+    <ul>{% for e in config_errors %}<li>{{ e }}</li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+  {% if not connected and connection_error %}
+  <div class="alert alert--error banner" role="alert">
+    Could not connect to Plex: {{ connection_error }}
+  </div>
+  {% endif %}
+
+  <!-- ── Workspace ─────────────────────────────────────────── -->
+  <main class="workspace">
+
+    <!-- Left: media selection -->
+    <section class="panel media-panel" aria-label="Media selection">
+      <div class="seg" role="tablist" aria-label="Media type">
+        <button class="seg__btn" id="seg-tv" role="tab" data-type="show">TV Shows</button>
+        <button class="seg__btn" id="seg-movies" role="tab" data-type="movie">Movies</button>
+      </div>
+
+      <div class="search-row">
+        <input id="search-box" class="field__input search-input" type="search"
+               placeholder="Filter library…" autocomplete="off" />
+        <button id="clear-search" class="btn btn--ghost btn--sm" title="Clear filter">Clear</button>
+      </div>
+
+      <div class="select-all-row">
+        <label class="check check--all">
+          <input type="checkbox" id="select-all" />
+          <span id="select-all-label">All shows</span>
+        </label>
+        <span class="muted" id="selection-count">0 selected</span>
+      </div>
+
+      <div id="media-list" class="media-list" aria-busy="false">
+        <div class="empty">Loading library…</div>
+      </div>
+
+      <div id="seasons-block" class="seasons-block">
+        <div class="seasons-label">Seasons</div>
+        <div id="seasons-list" class="seasons-list">
+          <div class="muted small">Select a single show to choose a season.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right: actions, results, log -->
+    <section class="panel work-panel">
+      <div class="actions">
+        <button id="btn-scan" class="btn btn--primary">Scan for broken files</button>
+        <button id="btn-purge" class="btn btn--danger" disabled>Purge broken files</button>
+        {% if search_mode != 'off' %}
+        <button id="btn-arr" class="btn btn--accent" disabled>Search ARR (0)</button>
+        {% endif %}
+        <button id="btn-cancel" class="btn btn--ghost" disabled>Cancel</button>
+        <div class="actions__spacer"></div>
+        <button id="btn-clear-log" class="btn btn--ghost btn--sm">Clear log</button>
+      </div>
+
+      <div class="results">
+        <div class="results__head">
+          <h2 class="results__title">Unavailable media parts</h2>
+          <div class="results__meta">
+            <label class="check check--sm">
+              <input type="checkbox" id="broken-select-all" />
+              <span>Select all</span>
+            </label>
+            <span class="muted small" id="broken-count">No scan yet</span>
+          </div>
+        </div>
+        <div id="broken-list" class="broken-list">
+          <div class="empty">Run a scan to list unavailable parts.</div>
+        </div>
+      </div>
+
+      <div class="logwrap">
+        <div class="logwrap__head">
+          <span class="logwrap__title">Activity log</span>
+          <span id="job-state" class="job-state job-state--idle">Idle</span>
+        </div>
+        <div id="activity-log" class="activity-log" aria-live="polite"></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- ── Confirm modal ───────────────────────────────────────── -->
+<div id="modal-backdrop" class="modal-backdrop" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <h3 id="modal-title" class="modal__title">Confirm</h3>
+    <p id="modal-body" class="modal__body"></p>
+    <div class="modal__actions">
+      <button id="modal-cancel" class="btn btn--ghost">Cancel</button>
+      <button id="modal-confirm" class="btn btn--danger">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js" defer></script>
+{% endblock %}
