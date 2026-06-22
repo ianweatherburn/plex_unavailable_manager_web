@@ -24,6 +24,7 @@ from typing import Dict, List, Optional, Any
 from core.config import Config
 from core.plex_handler import PlexHandler
 from core.arr_handler import ArrHandler
+from core.pushover import PushoverClient
 from models.types import ScanTarget
 
 
@@ -58,6 +59,9 @@ class JobManager:
         self.config = config
         self.plex: Optional[PlexHandler] = None
         self.arr = ArrHandler(config.arr_config, config.library_mappings)
+        self.pushover = PushoverClient(
+            config.pushover_user_key, config.pushover_app_token
+        )
 
         # Connection / load state
         self.connected = False
@@ -550,8 +554,13 @@ class JobManager:
     # ── ARR operations ────────────────────────────────────────────────
 
     async def _refresh_arr_items(self, job: Job, items_dict: Dict) -> None:
-        """Ported from ArrOperationsMixin._refresh_arr_items."""
+        """Trigger an *arr rescan for each affected item, then send one summary
+        Pushover notification listing what was rescanned (movies by title, shows
+        by name). Ported/extended from ArrOperationsMixin._refresh_arr_items.
+        """
         job.log(f"[ARR] Triggering rescans for {len(items_dict)} item(s)...")
+        rescanned_movies: List[str] = []
+        rescanned_shows: List[str] = []
         for media_obj, library_name in items_dict.values():
             arr_instance = self.config.library_mappings.get(library_name)
             if not arr_instance:
@@ -568,12 +577,46 @@ class JobManager:
                 tmdbid = self._tmdb_for(media_obj)
                 item_id = await self.arr.search_radarr(arr_instance, title, year, tmdbid)
                 if item_id:
-                    await self.arr.trigger_radarr_rescan(arr_instance, item_id, title, job.log)
+                    ok = await self.arr.trigger_radarr_rescan(arr_instance, item_id, title, job.log)
+                    if ok:
+                        rescanned_movies.append(f"{title}{f' ({year})' if year else ''}")
             else:
                 item_id = await self.arr.search_sonarr(arr_instance, title, year)
                 if item_id:
-                    await self.arr.trigger_sonarr_rescan(arr_instance, item_id, title, job.log)
+                    ok = await self.arr.trigger_sonarr_rescan(arr_instance, item_id, title, job.log)
+                    if ok:
+                        rescanned_shows.append(title)
         job.log("[ARR] Rescan requests complete.")
+
+        await self._notify_rescan(job, rescanned_movies, rescanned_shows)
+
+    async def _notify_rescan(self, job: Job, movies: List[str], shows: List[str]) -> None:
+        """Send one Pushover summary for the rescans just triggered.
+
+        No-op (silent) when Pushover isn't configured. Runs the blocking HTTP
+        call off the event loop and never raises.
+        """
+        if not self.pushover.enabled:
+            return
+        if not movies and not shows:
+            return
+
+        lines: List[str] = []
+        if movies:
+            lines.append("Movies:")
+            lines.extend(f"\u2022 {m}" for m in movies)
+        if shows:
+            if lines:
+                lines.append("")
+            lines.append("Shows:")
+            lines.extend(f"\u2022 {s}" for s in shows)
+        message = "\n".join(lines)
+
+        sent = await asyncio.to_thread(
+            self.pushover.send, "PUM Rescan", message, job.log
+        )
+        if sent:
+            job.log("[PUSHOVER] Rescan summary notification sent.")
 
     async def _track_purged_item_for_search(self, job: Job, media_obj, library_name: str,
                                             rating_key=None, purged_seasons: Dict = None) -> None:

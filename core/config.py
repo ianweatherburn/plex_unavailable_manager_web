@@ -136,6 +136,10 @@ class Config:
         ) or os.urandom(32).hex()
         self._port = _get_int("PORT", 8080)
 
+        # Pushover (optional notifications)
+        self._pushover_user_key = os.environ.get("PUSHOVER_USER_KEY", "")
+        self._pushover_app_token = os.environ.get("PUSHOVER_APP_TOKEN", "")
+
     # ── Plex ──────────────────────────────────────────────────────────
     @property
     def plex_url(self) -> str:
@@ -203,6 +207,15 @@ class Config:
     @property
     def port(self) -> int:
         return self._port
+
+    # ── Pushover ──────────────────────────────────────────────────────
+    @property
+    def pushover_user_key(self) -> str:
+        return self._pushover_user_key
+
+    @property
+    def pushover_app_token(self) -> str:
+        return self._pushover_app_token
 
     # ── Validation ────────────────────────────────────────────────────
     def validation_errors(self) -> List[str]:

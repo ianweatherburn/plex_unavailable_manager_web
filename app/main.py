@@ -32,6 +32,7 @@ from fastapi.templating import Jinja2Templates
 from core.config import Config
 from app.job_manager import JobManager
 from app import auth
+from app.version import __version__
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -112,6 +113,7 @@ async def index(request: Request):
         "default_dry_run": config.default_dry_run,
         "search_mode": config.search_after_purge_mode,
         "plex_url": config.plex_url,
+        "version": __version__,
     })
 
 

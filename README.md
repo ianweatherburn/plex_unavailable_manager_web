@@ -168,6 +168,7 @@ Every variable is documented inline in `.env.example`. The important ones:
 | `LIBRARY_MAPPINGS` | Maps each library to an *arr instance. |
 | `DEFAULT_DRY_RUN` | Start with dry-run on (recommended). |
 | `SEARCH_AFTER_PURGE_MODE` | `off` / `manual` / `all`. |
+| `PUSHOVER_USER_KEY`, `PUSHOVER_APP_TOKEN` | Optional. If both set, a Pushover summary is sent after each post-purge rescan. |
 | `MEDIA_HOST_PATH`, `MEDIA_CONTAINER_PATH` | The volume mapping (see warning above). |
 | `PUID`, `PGID` | Owner of your media, so the container can delete it. |
 
