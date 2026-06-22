@@ -555,12 +555,15 @@ class JobManager:
 
     async def _refresh_arr_items(self, job: Job, items_dict: Dict) -> None:
         """Trigger an *arr rescan for each affected item, then send one summary
-        Pushover notification listing what was rescanned (movies by title, shows
-        by name). Ported/extended from ArrOperationsMixin._refresh_arr_items.
+        Pushover notification listing what was rescanned, grouped by the Plex
+        library name the instance maps to (e.g. "Movies 4K" rather than the raw
+        "radarr4k" key). Ported/extended from ArrOperationsMixin._refresh_arr_items.
         """
         job.log(f"[ARR] Triggering rescans for {len(items_dict)} item(s)...")
-        rescanned_movies: List[str] = []
-        rescanned_shows: List[str] = []
+        # {group_label: [display_title, ...]} preserving insertion order. The
+        # group label is the Plex library name (resolved from the instance),
+        # falling back to the raw instance key if no mapping exists.
+        rescanned: Dict[str, List[str]] = {}
         for media_obj, library_name in items_dict.values():
             arr_instance = self.config.library_mappings.get(library_name)
             if not arr_instance:
@@ -572,6 +575,9 @@ class JobManager:
             if not title:
                 continue
 
+            # Group by the library name we already have for this item.
+            group_label = library_name or arr_instance
+
             job.log(f"[ARR] Searching for '{title}' in {arr_instance}...")
             if is_movie:
                 tmdbid = self._tmdb_for(media_obj)
@@ -579,38 +585,44 @@ class JobManager:
                 if item_id:
                     ok = await self.arr.trigger_radarr_rescan(arr_instance, item_id, title, job.log)
                     if ok:
-                        rescanned_movies.append(f"{title}{f' ({year})' if year else ''}")
+                        rescanned.setdefault(group_label, []).append(
+                            f"{title}{f' ({year})' if year else ''}"
+                        )
             else:
                 item_id = await self.arr.search_sonarr(arr_instance, title, year)
                 if item_id:
                     ok = await self.arr.trigger_sonarr_rescan(arr_instance, item_id, title, job.log)
                     if ok:
-                        rescanned_shows.append(title)
+                        rescanned.setdefault(group_label, []).append(title)
         job.log("[ARR] Rescan requests complete.")
 
-        await self._notify_rescan(job, rescanned_movies, rescanned_shows)
+        await self._notify_rescan(job, rescanned)
 
-    async def _notify_rescan(self, job: Job, movies: List[str], shows: List[str]) -> None:
-        """Send one Pushover summary for the rescans just triggered.
+    async def _notify_rescan(self, job: Job, rescanned: Dict[str, List[str]]) -> None:
+        """Send one Pushover summary for the rescans just triggered, grouped by
+        Plex library name so Movies / Movies 4K / Shows / Shows 4K are
+        distinguishable.
 
-        No-op (silent) when Pushover isn't configured. Runs the blocking HTTP
-        call off the event loop and never raises.
+        No-op (silent) when Pushover isn't configured or nothing was rescanned.
+        Runs the blocking HTTP call off the event loop and never raises.
         """
         if not self.pushover.enabled:
             return
-        if not movies and not shows:
+        if not rescanned:
             return
 
         lines: List[str] = []
-        if movies:
-            lines.append("Movies:")
-            lines.extend(f"\u2022 {m}" for m in movies)
-        if shows:
+        for group_label in sorted(rescanned.keys()):
+            titles = rescanned[group_label]
+            if not titles:
+                continue
             if lines:
                 lines.append("")
-            lines.append("Shows:")
-            lines.extend(f"\u2022 {s}" for s in shows)
+            lines.append(f"{group_label}:")
+            lines.extend(f"\u2022 {t}" for t in titles)
         message = "\n".join(lines)
+        if not message:
+            return
 
         sent = await asyncio.to_thread(
             self.pushover.send, "PUM Rescan", message, job.log
