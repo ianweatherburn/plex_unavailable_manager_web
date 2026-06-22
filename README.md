@@ -85,7 +85,9 @@ through three steps:
    This runs immediately after the purge regardless of search mode.
 2. **Monitor** — the movie is set monitored; for a show, only the season(s) you
    actually purged from are set monitored (other seasons are left untouched).
-3. **Search** (`MoviesSearch` / `SeriesSearch`) to re-grab the monitored item.
+   The change is read back and verified before searching.
+3. **Search** (`MoviesSearch` for movies, per-season `SeasonSearch` for shows)
+   to re-grab exactly what was removed.
 
 Note: this is a Radarr/Sonarr re-download flow, not a Plex action. Plex is
 already up to date after the purge, which removed the dead entry from Plex's

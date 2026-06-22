@@ -6,11 +6,13 @@ support post-purge monitoring:
   After a purge, for each affected item the job manager runs:
     1. Rescan   (RefreshMovie / RescanSeries)  -> *arr notices the file is gone
     2. Monitor  (set monitored = true)          -> movie, or only purged seasons
-    3. Search   (MoviesSearch / SeriesSearch)   -> re-grab the monitored item
+    3. Search   (MoviesSearch / SeasonSearch)   -> re-grab the monitored item
 
 Monitoring in Radarr/Sonarr v3 is a state change on the resource itself, not a
 /command. So steps that set monitoring GET the resource, mutate the
-``monitored`` flags, and PUT it back.
+``monitored`` flags, PUT it back, and then GET again to verify it stuck. Shows
+are searched per purged season via SeasonSearch, which targets the named season
+directly instead of relying on the series-wide monitored flag.
 """
 
 import os
@@ -159,13 +161,14 @@ class ArrHandler:
     async def set_seasons_monitored(self, arr_instance: str, series_id: int, title: str,
                                     season_numbers: Iterable[int], monitored: bool = True,
                                     log_callback=None) -> bool:
-        """Set monitored on specific seasons of a Sonarr series.
+        """Set monitored on specific seasons of a Sonarr series, and verify it stuck.
 
         Sonarr v3: GET /series/{id}, flip ``monitored`` on the matching entries
-        in ``seasons[]``, then PUT the whole series back. Only the seasons in
-        ``season_numbers`` are changed; other seasons are left as-is. The series'
-        own ``monitored`` flag is set true if any target season is monitored, so
-        Sonarr will act on it.
+        in ``seasons[]``, set the series' own ``monitored`` true, then PUT the
+        whole series back. After the PUT we GET the series again and confirm the
+        target seasons report monitored=True; this catches the case where Sonarr
+        silently ignored the change (e.g. an in-flight rescan). Only the seasons
+        in ``season_numbers`` are touched; others are left as-is.
         """
         base_url, api_key = self._conf(arr_instance)
         if not base_url:
@@ -177,24 +180,47 @@ class ArrHandler:
             return False
         try:
             series = self._get_json(base_url, api_key, f"/api/v3/series/{series_id}")
-            changed = []
+            found = {s.get("seasonNumber") for s in series.get("seasons", [])}
+            missing = wanted - found
+            if missing and log_callback:
+                log_callback(
+                    f"[WARN] '{title}' has no season(s) {sorted(missing)} in Sonarr; "
+                    f"available: {sorted(n for n in found if n is not None)}"
+                )
             for season in series.get("seasons", []):
                 if season.get("seasonNumber") in wanted:
-                    if season.get("monitored") != monitored:
-                        season["monitored"] = monitored
-                        changed.append(season.get("seasonNumber"))
+                    season["monitored"] = monitored
             if monitored:
                 series["monitored"] = True
             ok = self._put_json(base_url, api_key, f"/api/v3/series/{series_id}", series)
+            if not ok:
+                if log_callback:
+                    log_callback(f"[ERROR] PUT failed setting season monitoring for '{title}'")
+                return False
+
+            # Verify the change actually took effect.
+            verify = self._get_json(base_url, api_key, f"/api/v3/series/{series_id}")
+            actual = {
+                s.get("seasonNumber"): s.get("monitored")
+                for s in verify.get("seasons", [])
+                if s.get("seasonNumber") in wanted
+            }
+            confirmed = sorted(n for n, m in actual.items() if m == monitored)
+            not_confirmed = sorted(n for n in wanted if actual.get(n) != monitored)
             if log_callback:
-                if ok:
-                    season_str = ", ".join(f"S{n:02d}" for n in sorted(wanted))
+                if confirmed:
+                    season_str = ", ".join(f"S{n:02d}" for n in confirmed)
                     log_callback(
-                        f"[ARR-MONITOR] Set {season_str} monitored={monitored} for '{title}' in {arr_instance}"
+                        f"[ARR-MONITOR] Confirmed {season_str} monitored={monitored} "
+                        f"for '{title}' in {arr_instance}"
                     )
-                else:
-                    log_callback(f"[ERROR] Failed to set season monitoring for '{title}'")
-            return ok
+                if not_confirmed:
+                    nc = ", ".join(f"S{n:02d}" for n in not_confirmed)
+                    log_callback(
+                        f"[WARN] Could not confirm {nc} monitored for '{title}' "
+                        f"(Sonarr may still be processing a rescan)"
+                    )
+            return bool(confirmed)
         except Exception as e:
             if log_callback:
                 log_callback(f"[ERROR] Season monitor update failed for '{title}': {e}")

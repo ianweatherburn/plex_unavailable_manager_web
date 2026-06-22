@@ -443,10 +443,13 @@ class JobManager:
             job.log(f"Starting purge ({'DRY-RUN' if dry_run else 'LIVE'})...")
             media_items_to_refresh: Dict[Any, tuple] = {}
             self.purged_items = {}
-            arr_lookup_done = set()
             # Track which season numbers were purged per show (by ratingKey),
             # so Sonarr monitors only the affected seasons.
             purged_seasons: Dict[Any, set] = {}
+            # Per show/movie (by ratingKey): (media_obj, library_name). The ARR
+            # lookup is done once per item AFTER the purge loop, when the full
+            # set of affected seasons is known.
+            affected_items: Dict[Any, tuple] = {}
 
             total = len(part_ids)
             purged_count = 0
@@ -494,16 +497,17 @@ class JobManager:
                         season_number = cache_data.get("season_number")
                         if media_obj and section:
                             key = media_obj.ratingKey
-                            # Accumulate affected seasons for this show (TV only).
+                            # Accumulate affected seasons + remember the object/library
+                            # for this show. The ARR lookup is deferred until after
+                            # the loop, once ALL purged seasons are known, so a show
+                            # with broken episodes across several seasons monitors
+                            # every affected season (not just the first one seen).
                             if season_number is not None:
                                 purged_seasons.setdefault(key, set()).add(int(season_number))
                             if self.config.refresh_arr_after_purge and key not in media_items_to_refresh:
                                 media_items_to_refresh[key] = (media_obj, section.title)
-                            if self.config.search_after_purge_mode != "off" and key not in arr_lookup_done:
-                                arr_lookup_done.add(key)
-                                await self._track_purged_item_for_search(
-                                    job, media_obj, section.title, key, purged_seasons
-                                )
+                            if key not in affected_items:
+                                affected_items[key] = (media_obj, section.title)
                     else:
                         job.log("[ERROR] Failed to purge item from Plex database.")
                     await asyncio.sleep(0)
@@ -518,6 +522,15 @@ class JobManager:
 
                 if media_items_to_refresh and self.config.refresh_arr_after_purge:
                     await self._refresh_arr_items(job, media_items_to_refresh)
+
+                # ARR lookup, deferred until here so every affected season is
+                # known. Builds self.purged_items (movie ids / series ids + the
+                # full set of purged season numbers per show).
+                if self.config.search_after_purge_mode != "off":
+                    for key, (media_obj, library_name) in affected_items.items():
+                        await self._track_purged_item_for_search(
+                            job, media_obj, library_name, key, purged_seasons
+                        )
 
                 pending = sum(len(v) for v in self.purged_items.values())
                 await job.emit("purge_result", {
@@ -680,16 +693,25 @@ class JobManager:
                 else:
                     seasons = item.get("seasons", [])
                     if seasons:
-                        # Step 2: monitor only the purged seasons.
+                        # Step 2: monitor only the purged seasons (verified).
                         await self.arr.set_seasons_monitored(
                             arr_instance, item_id, title, seasons, True, job.log
                         )
+                        # Step 3: search each purged season explicitly. SeasonSearch
+                        # targets the named season directly, so it doesn't depend on
+                        # Sonarr's interpretation of the series-wide monitored flag.
+                        for sn in seasons:
+                            if job.cancelled:
+                                break
+                            await self.arr.trigger_season_search(
+                                arr_instance, item_id, sn, title, job.log
+                            )
                     else:
+                        # No specific seasons recorded: fall back to a series-wide
+                        # search of whatever is already monitored.
                         job.log(f"[ARR-MONITOR] No specific seasons recorded for '{title}'; "
-                                f"leaving monitoring unchanged.")
-                    # Step 3: search the series' monitored episodes.
-                    job.log(f"[ARR-SEARCH] Searching '{title}' ({current}/{total})")
-                    await self.arr.trigger_series_search(arr_instance, item_id, title, job.log)
+                                f"running a series-wide search of monitored episodes.")
+                        await self.arr.trigger_series_search(arr_instance, item_id, title, job.log)
 
                 if current < total:
                     await asyncio.sleep(self.config.search_rate_limit_seconds)
