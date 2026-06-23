@@ -37,6 +37,7 @@
     selectAll: document.getElementById("select-all"),
     selectAllLabel: document.getElementById("select-all-label"),
     selectionCount: document.getElementById("selection-count"),
+    clearSelection: document.getElementById("clear-selection"),
     mediaList: document.getElementById("media-list"),
     seasonsBlock: document.getElementById("seasons-block"),
     seasonsList: document.getElementById("seasons-list"),
@@ -123,6 +124,26 @@
       ? visibleItems().length
       : state.selected.size;
     el.selectionCount.textContent = `${n} selected`;
+    el.selectionCount.classList.toggle("has-selection", n > 0);
+    // Clear button is enabled whenever there is anything to clear.
+    const hasAny = state.allSelected || state.selected.size > 0;
+    if (el.clearSelection) el.clearSelection.disabled = !hasAny;
+  }
+
+  // Clears all current selections (individual + the "All" pseudo-selection)
+  // and resets the season picker. Used by the Clear-selection button and
+  // automatically whenever the search filter changes.
+  function clearSelection() {
+    state.selected.clear();
+    state.allSelected = false;
+    state.seasons = [];
+    state.selectedSeason = "all";
+    if (el.selectAll) el.selectAll.checked = false;
+    if (!isMovies()) {
+      el.seasonsList.innerHTML = `<div class="muted small">Select a single show to choose a season.</div>`;
+    }
+    // Re-render so row highlights/checkboxes reset.
+    renderMediaList();
   }
 
   // ── Media type switch ───────────────────────────────────
@@ -139,6 +160,7 @@
     el.selectAllLabel.textContent = isMovies() ? "All movies" : "All shows";
     el.seasonsBlock.classList.toggle("is-visible", !isMovies());
     el.search.value = "";
+    lastSearchValue = "";
     loadLibrary();
   }
 
@@ -259,12 +281,37 @@
   });
 
   // ── Search ──────────────────────────────────────────────
+  // Changing the filter clears the current selection, so shows that scroll out
+  // of view can't remain silently selected and get scanned unexpectedly.
   let searchTimer = null;
+  let lastSearchValue = "";
+  function onSearchChanged() {
+    const v = el.search.value.trim();
+    if (v !== lastSearchValue) {
+      lastSearchValue = v;
+      clearSelection();   // also re-renders the list
+    } else {
+      renderMediaList();
+    }
+  }
   el.search.addEventListener("input", () => {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(renderMediaList, 200);
+    searchTimer = setTimeout(onSearchChanged, 200);
   });
-  el.clearSearch.addEventListener("click", () => { el.search.value = ""; renderMediaList(); el.search.focus(); });
+  el.clearSearch.addEventListener("click", () => {
+    el.search.value = "";
+    if (lastSearchValue !== "") { lastSearchValue = ""; clearSelection(); }
+    else { renderMediaList(); }
+    el.search.focus();
+  });
+
+  // Clear-selection button
+  if (el.clearSelection) {
+    el.clearSelection.addEventListener("click", () => {
+      clearSelection();
+      updateSelectionCount();
+    });
+  }
 
   // ── Build scan selection payload ────────────────────────
   function buildScanPayload() {

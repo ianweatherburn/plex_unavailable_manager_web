@@ -269,7 +269,10 @@ button, input { font-family: inherit; }
 .search-row { display: flex; gap: 8px; }
 .search-input { flex: 1; }
 
-.select-all-row { display: flex; align-items: center; justify-content: space-between; }
+.select-all-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.select-all-row__right { display: flex; align-items: center; gap: 10px; }
+#selection-count { font-weight: 600; }
+#selection-count.has-selection { color: var(--accent); }
 
 .check { display: inline-flex; align-items: center; gap: 9px; cursor: pointer; font-size: 13.5px; }
 .check input { width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; flex: none; }

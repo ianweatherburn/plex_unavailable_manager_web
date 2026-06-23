@@ -80,7 +80,10 @@
           <input type="checkbox" id="select-all" />
           <span id="select-all-label">All shows</span>
         </label>
-        <span class="muted" id="selection-count">0 selected</span>
+        <div class="select-all-row__right">
+          <span class="muted" id="selection-count">0 selected</span>
+          <button id="clear-selection" class="btn btn--ghost btn--sm" title="Clear all selected items" disabled>Clear selection</button>
+        </div>
       </div>
 
       <div id="media-list" class="media-list" aria-busy="false">
