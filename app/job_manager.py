@@ -79,6 +79,10 @@ class JobManager:
 
         # ARR purge tracking
         self.purged_items: Dict[str, list] = {}
+        # Rescan command ids captured during the post-purge refresh, keyed by
+        # "<arr_instance>:<item_id>", so the search step can wait for the
+        # matching rescan to complete before searching that item.
+        self._rescan_commands: Dict[str, int] = {}
 
         # Concurrency guard
         self._active_job: Optional[Job] = None
@@ -564,6 +568,8 @@ class JobManager:
         # group label is the Plex library name (resolved from the instance),
         # falling back to the raw instance key if no mapping exists.
         rescanned: Dict[str, List[str]] = {}
+        # Fresh rescan-command map for this batch.
+        self._rescan_commands = {}
         for media_obj, library_name in items_dict.values():
             arr_instance = self.config.library_mappings.get(library_name)
             if not arr_instance:
@@ -583,16 +589,18 @@ class JobManager:
                 tmdbid = self._tmdb_for(media_obj)
                 item_id = await self.arr.search_radarr(arr_instance, title, year, tmdbid)
                 if item_id:
-                    ok = await self.arr.trigger_radarr_rescan(arr_instance, item_id, title, job.log)
-                    if ok:
+                    command_id = await self.arr.trigger_radarr_rescan(arr_instance, item_id, title, job.log)
+                    if command_id:
+                        self._rescan_commands[f"{arr_instance}:{item_id}"] = command_id
                         rescanned.setdefault(group_label, []).append(
                             f"{title}{f' ({year})' if year else ''}"
                         )
             else:
                 item_id = await self.arr.search_sonarr(arr_instance, title, year)
                 if item_id:
-                    ok = await self.arr.trigger_sonarr_rescan(arr_instance, item_id, title, job.log)
-                    if ok:
+                    command_id = await self.arr.trigger_sonarr_rescan(arr_instance, item_id, title, job.log)
+                    if command_id:
+                        self._rescan_commands[f"{arr_instance}:{item_id}"] = command_id
                         rescanned.setdefault(group_label, []).append(title)
         job.log("[ARR] Rescan requests complete.")
 
@@ -714,17 +722,22 @@ class JobManager:
             self._finish_job(job)
 
     async def _search_arr(self, job: Job) -> None:
-        """Per affected item: set monitored, then trigger its search.
+        """Per affected item: wait for its rescan to finish, set monitored, then search.
 
-        Step 1 (rescan) already ran in ``_refresh_arr_items`` immediately after
-        the purge, so *arr already knows the file is gone. Here we:
+        Step 1 (rescan) was triggered in ``_refresh_arr_items`` right after the
+        purge. Here, before searching each item, we wait for that item's rescan
+        command to report completed (bounded by ARR_RESCAN_TIMEOUT), so the
+        search isn't issued before *arr has finished re-reading the disk and
+        marked the files missing. On timeout/failure we log a warning and search
+        anyway. Then:
           * Movies: set the movie monitored, then MoviesSearch.
-          * Shows:  set the purged season(s) monitored, then SeriesSearch.
+          * Shows:  set the purged season(s) monitored, then per-season SeasonSearch.
         """
         total = self.pending_arr_count()
         if total == 0:
             return
         job.log(f"[ARR-SEARCH] Monitoring + searching {total} item(s)...")
+        timeout = self.config.arr_rescan_timeout
         current = 0
         for arr_instance, items in self.purged_items.items():
             is_movie = arr_instance.startswith("radarr")
@@ -739,6 +752,14 @@ class JobManager:
                 item_id = item.get("id") if is_movie else item.get("series_id")
                 if not item_id:
                     continue
+
+                # Wait for this item's rescan to complete before searching, so
+                # the search sees the files as missing.
+                command_id = self._rescan_commands.get(f"{arr_instance}:{item_id}")
+                if command_id:
+                    await self.arr.wait_for_command(
+                        arr_instance, command_id, timeout, label="rescan", log_callback=job.log
+                    )
 
                 if is_movie:
                     # Step 2: monitor, Step 3: search.
@@ -772,4 +793,5 @@ class JobManager:
                     await asyncio.sleep(self.config.search_rate_limit_seconds)
         job.log(f"[ARR-SEARCH] Complete. Processed {total} item(s).")
         self.purged_items = {}
+        self._rescan_commands = {}
         await job.emit("arr_search_result", {"pending_arr_search": 0})

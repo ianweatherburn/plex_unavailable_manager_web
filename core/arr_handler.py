@@ -18,6 +18,7 @@ directly instead of relying on the series-wide monitored flag.
 import os
 import re
 import json
+import asyncio
 import urllib.request
 from typing import Optional, Dict, List, Iterable
 
@@ -110,18 +111,20 @@ class ArrHandler:
 
     # ── Rescans (step 1) ──────────────────────────────────────────────
 
-    async def trigger_radarr_rescan(self, arr_instance: str, movie_id: int, title: str, log_callback=None) -> bool:
-        """Trigger a rescan for a specific movie in Radarr."""
-        return await self._post_command(
+    async def trigger_radarr_rescan(self, arr_instance: str, movie_id: int, title: str, log_callback=None):
+        """Trigger a rescan for a specific movie in Radarr. Returns the command id
+        (truthy) on success, or None on failure."""
+        return await self._post_command_returning_id(
             arr_instance,
             {"name": "RefreshMovie", "movieIds": [movie_id]},
             f"[ARR] Rescan triggered for '{title}' in {arr_instance}",
             log_callback,
         )
 
-    async def trigger_sonarr_rescan(self, arr_instance: str, series_id: int, title: str, log_callback=None) -> bool:
-        """Trigger a rescan for a specific TV series in Sonarr."""
-        return await self._post_command(
+    async def trigger_sonarr_rescan(self, arr_instance: str, series_id: int, title: str, log_callback=None):
+        """Trigger a rescan for a specific TV series in Sonarr. Returns the command
+        id (truthy) on success, or None on failure."""
+        return await self._post_command_returning_id(
             arr_instance,
             {"name": "RescanSeries", "seriesId": series_id},
             f"[ARR] Rescan triggered for '{title}' in {arr_instance}",
@@ -259,10 +262,15 @@ class ArrHandler:
     # ── Command helper ────────────────────────────────────────────────
 
     async def _post_command(self, arr_instance: str, command: dict, success_msg: str, log_callback=None) -> bool:
-        """POST a command to an ARR instance's /command endpoint."""
+        """POST a command to an ARR instance's /command endpoint. Returns True on 2xx."""
+        return await self._post_command_returning_id(arr_instance, command, success_msg, log_callback) is not None
+
+    async def _post_command_returning_id(self, arr_instance: str, command: dict,
+                                         success_msg: str, log_callback=None) -> Optional[int]:
+        """POST a command and return its command id (for polling), or None on failure."""
         base_url, api_key = self._conf(arr_instance)
         if not base_url:
-            return False
+            return None
         try:
             url = f"{base_url}/api/v3/command"
             headers = {"X-Api-Key": api_key, "Content-Type": "application/json"}
@@ -272,7 +280,62 @@ class ArrHandler:
                 if response.status in range(200, 300):
                     if log_callback:
                         log_callback(success_msg)
-                    return True
+                    try:
+                        body = json.loads(response.read().decode("utf-8"))
+                        return body.get("id")
+                    except Exception:
+                        return None
         except Exception:
             pass
+        return None
+
+    def get_command_status(self, arr_instance: str, command_id: int) -> Optional[str]:
+        """Return an *arr command's status string (queued/started/completed/failed),
+        or None if it can't be read."""
+        base_url, api_key = self._conf(arr_instance)
+        if not base_url or not command_id:
+            return None
+        try:
+            body = self._get_json(base_url, api_key, f"/api/v3/command/{command_id}")
+            return body.get("status")
+        except Exception:
+            return None
+
+    async def wait_for_command(self, arr_instance: str, command_id: int, timeout: int,
+                               label: str = "rescan", log_callback=None) -> bool:
+        """Poll an *arr command until it completes, fails, or the timeout elapses.
+
+        Returns True only when the command reports ``completed``. On failure or
+        timeout it returns False (the caller decides whether to proceed). This
+        is a *bounded* wait: it returns the moment the command finishes, so a
+        fast rescan resolves in a second or two; only a stuck command waits the
+        full timeout.
+        """
+        if not command_id:
+            return False
+        import time
+        start = time.time()
+        checks = 0
+        while time.time() - start < timeout:
+            status = await asyncio.to_thread(self.get_command_status, arr_instance, command_id)
+            if status == "completed":
+                if log_callback:
+                    log_callback(f"[ARR] {label.capitalize()} completed in {arr_instance} "
+                                 f"({int(time.time() - start)}s).")
+                return True
+            if status in ("failed", "aborted", "cancelled"):
+                if log_callback:
+                    log_callback(f"[WARN] {label.capitalize()} {status} in {arr_instance}.")
+                return False
+            checks += 1
+            if checks == 1 and log_callback:
+                log_callback(f"[ARR] Waiting for {label} to complete in {arr_instance} "
+                             f"(timeout {timeout}s)...")
+            elif checks % 6 == 0 and log_callback:
+                log_callback(f"[ARR] Still waiting for {label} in {arr_instance} "
+                             f"({int(time.time() - start)}s)...")
+            await asyncio.sleep(2)
+        if log_callback:
+            log_callback(f"[WARN] Timed out after {timeout}s waiting for {label} to complete "
+                         f"in {arr_instance}; proceeding anyway.")
         return False

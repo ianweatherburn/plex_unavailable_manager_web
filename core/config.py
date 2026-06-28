@@ -95,6 +95,9 @@ class Config:
         self._refresh_arr_after_purge = _get_bool("REFRESH_ARR_AFTER_PURGE", True)
         self._search_after_purge_mode = os.environ.get("SEARCH_AFTER_PURGE_MODE", "manual")
         self._search_rate_limit_seconds = _get_int("SEARCH_RATE_LIMIT_SECONDS", 2)
+        # Max seconds to wait for an *arr rescan command to complete before
+        # searching. Bounded wait: returns as soon as the rescan finishes.
+        self._arr_rescan_timeout = _get_int("ARR_RESCAN_TIMEOUT", 120)
 
         # Libraries
         self._movie_libraries = _get_list("MOVIE_LIBRARIES", ["Movies", "Movies 4K"])
@@ -177,6 +180,10 @@ class Config:
     @property
     def search_rate_limit_seconds(self) -> int:
         return self._search_rate_limit_seconds
+
+    @property
+    def arr_rescan_timeout(self) -> int:
+        return self._arr_rescan_timeout
 
     # ── Libraries ─────────────────────────────────────────────────────
     @property
