@@ -89,8 +89,10 @@ through three steps:
    re-reading the disk and marked the files missing. On timeout it searches
    anyway and logs a warning.
 2. **Monitor** — the movie is set monitored; for a show, only the season(s) you
-   actually purged from are set monitored (other seasons are left untouched).
-   The change is read back and verified before searching.
+   actually purged from are set monitored, **and the specific purged episodes are
+   set monitored too** (Sonarr's season-level monitoring does not flip existing
+   episodes, and `SeasonSearch` only grabs monitored episodes, so the episodes
+   must be monitored explicitly). Both changes are read back and verified.
 3. **Search** (`MoviesSearch` for movies, per-season `SeasonSearch` for shows)
    to re-grab exactly what was removed.
 

@@ -229,6 +229,75 @@ class ArrHandler:
                 log_callback(f"[ERROR] Season monitor update failed for '{title}': {e}")
             return False
 
+    async def set_episodes_monitored(self, arr_instance: str, series_id: int, title: str,
+                                     season_episode_pairs: Iterable, monitored: bool = True,
+                                     log_callback=None) -> bool:
+        """Monitor specific episodes of a Sonarr series, and verify it stuck.
+
+        Setting a *season* monitored does NOT flip already-existing episodes to
+        monitored, and SeasonSearch only grabs monitored episodes. So after
+        monitoring the season we must also monitor the individual episodes.
+
+        ``season_episode_pairs`` is an iterable of (season_number, episode_number)
+        tuples. This GETs the series' episodes, maps those pairs to episode ids,
+        PUTs /episode/monitor for them, then GETs again to confirm.
+        """
+        base_url, api_key = self._conf(arr_instance)
+        if not base_url:
+            return False
+        wanted = {(int(s), int(e)) for s, e in season_episode_pairs}
+        if not wanted:
+            if log_callback:
+                log_callback(f"[ARR-MONITOR] No episodes to monitor for '{title}'")
+            return False
+        try:
+            episodes = self._get_json(base_url, api_key, f"/api/v3/episode?seriesId={series_id}")
+            # Map (season, episode) -> episode id
+            id_by_pair = {
+                (ep.get("seasonNumber"), ep.get("episodeNumber")): ep.get("id")
+                for ep in episodes
+            }
+            target_ids = [id_by_pair[p] for p in wanted if p in id_by_pair and id_by_pair[p] is not None]
+            missing = sorted(p for p in wanted if p not in id_by_pair)
+            if missing and log_callback:
+                miss_str = ", ".join(f"S{s:02d}E{e:02d}" for s, e in missing)
+                log_callback(f"[WARN] '{title}': episode(s) {miss_str} not found in Sonarr")
+            if not target_ids:
+                if log_callback:
+                    log_callback(f"[WARN] No matching Sonarr episodes to monitor for '{title}'")
+                return False
+
+            ok = self._put_json(
+                base_url, api_key, "/api/v3/episode/monitor",
+                {"episodeIds": target_ids, "monitored": monitored},
+            )
+            if not ok:
+                if log_callback:
+                    log_callback(f"[ERROR] PUT failed setting episode monitoring for '{title}'")
+                return False
+
+            # Verify.
+            verify = self._get_json(base_url, api_key, f"/api/v3/episode?seriesId={series_id}")
+            mon_by_id = {ep.get("id"): ep.get("monitored") for ep in verify}
+            confirmed = [eid for eid in target_ids if mon_by_id.get(eid) == monitored]
+            not_confirmed = [eid for eid in target_ids if mon_by_id.get(eid) != monitored]
+            if log_callback:
+                if confirmed:
+                    log_callback(
+                        f"[ARR-MONITOR] Confirmed {len(confirmed)} episode(s) monitored={monitored} "
+                        f"for '{title}' in {arr_instance}"
+                    )
+                if not_confirmed:
+                    log_callback(
+                        f"[WARN] Could not confirm {len(not_confirmed)} episode(s) monitored "
+                        f"for '{title}' (Sonarr may still be processing a rescan)"
+                    )
+            return bool(confirmed)
+        except Exception as e:
+            if log_callback:
+                log_callback(f"[ERROR] Episode monitor update failed for '{title}': {e}")
+            return False
+
     # ── Searches (step 3) ─────────────────────────────────────────────
 
     async def trigger_movie_search(self, arr_instance: str, movie_id: int, title: str, log_callback=None) -> bool:

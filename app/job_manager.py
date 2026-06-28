@@ -411,7 +411,8 @@ class JobManager:
             "media_id": broken["media_id"],
             "part_id": broken["part_id"],
             "file_path": broken["file_path"],
-            "season_number": broken.get("season_number"),  # None for movies
+            "season_number": broken.get("season_number"),    # None for movies
+            "episode_index": broken.get("episode_index"),    # None for movies
             "media_obj": target.plex_obj,
             "library_section": target.library_section,
         }
@@ -454,6 +455,10 @@ class JobManager:
             # Track which season numbers were purged per show (by ratingKey),
             # so Sonarr monitors only the affected seasons.
             purged_seasons: Dict[Any, set] = {}
+            # Track the specific (season, episode) pairs purged per show, so
+            # Sonarr monitors exactly the removed episodes (season-level monitoring
+            # alone does not flip existing episodes to monitored).
+            purged_episodes: Dict[Any, set] = {}
             # Per show/movie (by ratingKey): (media_obj, library_name). The ARR
             # lookup is done once per item AFTER the purge loop, when the full
             # set of affected seasons is known.
@@ -503,15 +508,21 @@ class JobManager:
                         media_obj = cache_data.get("media_obj")
                         section = cache_data.get("library_section")
                         season_number = cache_data.get("season_number")
+                        episode_index = cache_data.get("episode_index")
                         if media_obj and section:
                             key = media_obj.ratingKey
-                            # Accumulate affected seasons + remember the object/library
-                            # for this show. The ARR lookup is deferred until after
-                            # the loop, once ALL purged seasons are known, so a show
-                            # with broken episodes across several seasons monitors
-                            # every affected season (not just the first one seen).
+                            # Accumulate affected seasons + the specific episodes,
+                            # and remember the object/library for this show. The
+                            # ARR lookup is deferred until after the loop, once ALL
+                            # purged seasons/episodes are known, so a show with
+                            # broken episodes across several seasons monitors every
+                            # affected season and episode (not just the first seen).
                             if season_number is not None:
                                 purged_seasons.setdefault(key, set()).add(int(season_number))
+                                if episode_index is not None:
+                                    purged_episodes.setdefault(key, set()).add(
+                                        (int(season_number), int(episode_index))
+                                    )
                             if self.config.refresh_arr_after_purge and key not in media_items_to_refresh:
                                 media_items_to_refresh[key] = (media_obj, section.title)
                             if key not in affected_items:
@@ -537,7 +548,7 @@ class JobManager:
                 if self.config.search_after_purge_mode != "off":
                     for key, (media_obj, library_name) in affected_items.items():
                         await self._track_purged_item_for_search(
-                            job, media_obj, library_name, key, purged_seasons
+                            job, media_obj, library_name, key, purged_seasons, purged_episodes
                         )
 
                 pending = sum(len(v) for v in self.purged_items.values())
@@ -639,12 +650,13 @@ class JobManager:
             job.log("[PUSHOVER] Rescan summary notification sent.")
 
     async def _track_purged_item_for_search(self, job: Job, media_obj, library_name: str,
-                                            rating_key=None, purged_seasons: Dict = None) -> None:
+                                            rating_key=None, purged_seasons: Dict = None,
+                                            purged_episodes: Dict = None) -> None:
         """Look up the purged item in the matching ARR instance and track it.
 
-        For movies, tracks the movie id. For shows, tracks the series id plus the
-        set of season numbers that were purged (used later to monitor only those
-        seasons before searching).
+        For movies, tracks the movie id. For shows, tracks the series id, the set
+        of season numbers purged, and the specific (season, episode) pairs purged
+        (so Sonarr can monitor exactly the removed episodes before searching).
         """
         arr_instance = self.config.library_mappings.get(library_name)
         if not arr_instance:
@@ -676,20 +688,26 @@ class JobManager:
                 job.log(f"[ARR-LOOKUP] Tracked movie ID {item_id}")
         else:
             seasons = sorted((purged_seasons or {}).get(rating_key, set()))
+            # (season, episode) pairs -> list for JSON-friendliness.
+            episodes = sorted((purged_episodes or {}).get(rating_key, set()))
             existing = next(
                 (p for p in self.purged_items[arr_instance] if p.get("series_id") == item_id),
                 None,
             )
             if existing:
-                # Merge any newly-affected seasons into the existing entry.
-                merged = sorted(set(existing.get("seasons", [])) | set(seasons))
-                existing["seasons"] = merged
+                # Merge any newly-affected seasons/episodes into the existing entry.
+                existing["seasons"] = sorted(set(existing.get("seasons", [])) | set(seasons))
+                existing_eps = {tuple(e) for e in existing.get("episodes", [])}
+                existing["episodes"] = sorted(existing_eps | set(episodes))
             else:
                 self.purged_items[arr_instance].append(
-                    {"series_id": item_id, "title": title, "type": "series", "seasons": seasons}
+                    {"series_id": item_id, "title": title, "type": "series",
+                     "seasons": seasons, "episodes": [list(e) for e in episodes]}
                 )
                 season_str = ", ".join(f"S{n:02d}" for n in seasons) if seasons else "(none)"
-                job.log(f"[ARR-LOOKUP] Tracked series ID {item_id}, seasons: {season_str}")
+                ep_str = ", ".join(f"S{s:02d}E{e:02d}" for s, e in episodes) if episodes else "(none)"
+                job.log(f"[ARR-LOOKUP] Tracked series ID {item_id}, seasons: {season_str}, "
+                        f"episodes: {ep_str}")
 
     def _tmdb_for(self, media_obj) -> Optional[str]:
         try:
@@ -768,14 +786,22 @@ class JobManager:
                     await self.arr.trigger_movie_search(arr_instance, item_id, title, job.log)
                 else:
                     seasons = item.get("seasons", [])
+                    episodes = item.get("episodes", [])  # list of [season, episode]
                     if seasons:
-                        # Step 2: monitor only the purged seasons (verified).
+                        # Step 2a: monitor the affected season(s) (verified).
                         await self.arr.set_seasons_monitored(
                             arr_instance, item_id, title, seasons, True, job.log
                         )
-                        # Step 3: search each purged season explicitly. SeasonSearch
-                        # targets the named season directly, so it doesn't depend on
-                        # Sonarr's interpretation of the series-wide monitored flag.
+                        # Step 2b: monitor the specific purged episodes. Season-level
+                        # monitoring alone does not flip existing episodes, and
+                        # SeasonSearch only grabs monitored episodes, so this is
+                        # what actually makes the search find the removed files.
+                        if episodes:
+                            await self.arr.set_episodes_monitored(
+                                arr_instance, item_id, title, episodes, True, job.log
+                            )
+                        # Step 3: search each affected season. SeasonSearch now
+                        # picks up the episodes we just monitored.
                         for sn in seasons:
                             if job.cancelled:
                                 break
