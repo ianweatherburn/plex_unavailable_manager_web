@@ -109,6 +109,23 @@ class ArrHandler:
         except Exception:
             return None
 
+    def get_series_season_count(self, arr_instance: str, series_id: int) -> int:
+        """Return the number of real seasons for a Sonarr series (excluding
+        season 0 / specials). Returns 0 if it can't be determined.
+
+        Used to scale the rescan-wait timeout: RescanSeries re-reads the whole
+        series, so a show with more seasons can take proportionally longer.
+        """
+        base_url, api_key = self._conf(arr_instance)
+        if not base_url or not series_id:
+            return 0
+        try:
+            series = self._get_json(base_url, api_key, f"/api/v3/series/{series_id}")
+            seasons = series.get("seasons", [])
+            return sum(1 for s in seasons if s.get("seasonNumber", 0) and s.get("seasonNumber") > 0)
+        except Exception:
+            return 0
+
     # ── Rescans (step 1) ──────────────────────────────────────────────
 
     async def trigger_radarr_rescan(self, arr_instance: str, movie_id: int, title: str, log_callback=None):

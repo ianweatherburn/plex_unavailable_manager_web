@@ -84,8 +84,11 @@ through three steps:
 1. **Rescan** (`RefreshMovie` / `RescanSeries`) so *arr notices the file is gone.
    This runs immediately after the purge regardless of search mode. The app
    captures the rescan command id and, before searching, **waits for that
-   rescan to actually complete** (polling the *arr command status, bounded by
-   `ARR_RESCAN_TIMEOUT`). This avoids searching before *arr has finished
+   rescan to actually complete** (polling the *arr command status). The wait is
+   bounded by `ARR_RESCAN_TIMEOUT`; for shows that ceiling is scaled by the
+   season count (factor `1 + (seasons - 1) * 0.5`, capped by
+   `ARR_RESCAN_TIMEOUT_MAX`), because a `RescanSeries` re-reads the whole series
+   and more seasons take longer. This avoids searching before *arr has finished
    re-reading the disk and marked the files missing. On timeout it searches
    anyway and logs a warning.
 2. **Monitor** — the movie is set monitored; for a show, only the season(s) you
@@ -176,6 +179,7 @@ Every variable is documented inline in `.env.example`. The important ones:
 | `DEFAULT_DRY_RUN` | Start with dry-run on (recommended). |
 | `SEARCH_AFTER_PURGE_MODE` | `off` / `manual` / `all`. |
 | `ARR_RESCAN_TIMEOUT` | Max seconds to wait for a rescan to finish before searching (default 120; bounded wait). |
+| `ARR_RESCAN_TIMEOUT_MAX` | Cap for the per-show scaled rescan wait (default 600; shows scale by season count, 0 disables the cap). |
 | `PUSHOVER_USER_KEY`, `PUSHOVER_APP_TOKEN` | Optional. If both set, a Pushover summary is sent after each post-purge rescan. |
 | `MEDIA_HOST_PATH`, `MEDIA_CONTAINER_PATH` | The volume mapping (see warning above). |
 | `PUID`, `PGID` | Owner of your media, so the container can delete it. |

@@ -98,6 +98,9 @@ class Config:
         # Max seconds to wait for an *arr rescan command to complete before
         # searching. Bounded wait: returns as soon as the rescan finishes.
         self._arr_rescan_timeout = _get_int("ARR_RESCAN_TIMEOUT", 120)
+        # Upper cap for the per-show scaled rescan timeout (shows multiply the
+        # base timeout by their season count; this caps the result).
+        self._arr_rescan_timeout_max = _get_int("ARR_RESCAN_TIMEOUT_MAX", 600)
 
         # Libraries
         self._movie_libraries = _get_list("MOVIE_LIBRARIES", ["Movies", "Movies 4K"])
@@ -184,6 +187,10 @@ class Config:
     @property
     def arr_rescan_timeout(self) -> int:
         return self._arr_rescan_timeout
+
+    @property
+    def arr_rescan_timeout_max(self) -> int:
+        return self._arr_rescan_timeout_max
 
     # ── Libraries ─────────────────────────────────────────────────────
     @property

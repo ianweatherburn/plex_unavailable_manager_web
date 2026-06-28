@@ -700,14 +700,20 @@ class JobManager:
                 existing_eps = {tuple(e) for e in existing.get("episodes", [])}
                 existing["episodes"] = sorted(existing_eps | set(episodes))
             else:
+                # Total season count drives the rescan-wait timeout scaling
+                # (RescanSeries re-reads the whole series).
+                season_count = await asyncio.to_thread(
+                    self.arr.get_series_season_count, arr_instance, item_id
+                )
                 self.purged_items[arr_instance].append(
                     {"series_id": item_id, "title": title, "type": "series",
-                     "seasons": seasons, "episodes": [list(e) for e in episodes]}
+                     "seasons": seasons, "episodes": [list(e) for e in episodes],
+                     "season_count": season_count}
                 )
                 season_str = ", ".join(f"S{n:02d}" for n in seasons) if seasons else "(none)"
                 ep_str = ", ".join(f"S{s:02d}E{e:02d}" for s, e in episodes) if episodes else "(none)"
-                job.log(f"[ARR-LOOKUP] Tracked series ID {item_id}, seasons: {season_str}, "
-                        f"episodes: {ep_str}")
+                job.log(f"[ARR-LOOKUP] Tracked series ID {item_id} ({season_count} season(s)), "
+                        f"seasons: {season_str}, episodes: {ep_str}")
 
     def _tmdb_for(self, media_obj) -> Optional[str]:
         try:
@@ -739,23 +745,47 @@ class JobManager:
         finally:
             self._finish_job(job)
 
+    @staticmethod
+    def _rescan_timeout_for(is_movie: bool, season_count: int,
+                            base_timeout: int, max_timeout: int) -> int:
+        """Compute the rescan-wait timeout for an item.
+
+        Movies use the flat base timeout. Shows scale by season count, because
+        RescanSeries re-reads the whole series and more seasons take longer:
+
+            factor = 1 + (season_count - 1) * 0.5
+
+        So 1 season = 1.0x, 2 = 1.5x, 3 = 2.0x, 4 = 2.5x, ... The result is
+        capped at ``max_timeout``. A show with an unknown/zero season count
+        falls back to the base timeout (factor 1.0).
+        """
+        if is_movie or not season_count or season_count <= 1:
+            return base_timeout
+        factor = 1.0 + (season_count - 1) * 0.5
+        scaled = int(round(base_timeout * factor))
+        if max_timeout and scaled > max_timeout:
+            return max_timeout
+        return scaled
+
     async def _search_arr(self, job: Job) -> None:
         """Per affected item: wait for its rescan to finish, set monitored, then search.
 
         Step 1 (rescan) was triggered in ``_refresh_arr_items`` right after the
         purge. Here, before searching each item, we wait for that item's rescan
-        command to report completed (bounded by ARR_RESCAN_TIMEOUT), so the
-        search isn't issued before *arr has finished re-reading the disk and
-        marked the files missing. On timeout/failure we log a warning and search
-        anyway. Then:
+        command to report completed (bounded by a timeout that, for shows, scales
+        with the season count), so the search isn't issued before *arr has
+        finished re-reading the disk and marked the files missing. On
+        timeout/failure we log a warning and search anyway. Then:
           * Movies: set the movie monitored, then MoviesSearch.
-          * Shows:  set the purged season(s) monitored, then per-season SeasonSearch.
+          * Shows:  monitor the purged season(s) + episodes, then per-season
+            SeasonSearch.
         """
         total = self.pending_arr_count()
         if total == 0:
             return
         job.log(f"[ARR-SEARCH] Monitoring + searching {total} item(s)...")
-        timeout = self.config.arr_rescan_timeout
+        base_timeout = self.config.arr_rescan_timeout
+        max_timeout = self.config.arr_rescan_timeout_max
         current = 0
         for arr_instance, items in self.purged_items.items():
             is_movie = arr_instance.startswith("radarr")
@@ -772,9 +802,14 @@ class JobManager:
                     continue
 
                 # Wait for this item's rescan to complete before searching, so
-                # the search sees the files as missing.
+                # the search sees the files as missing. For shows the timeout is
+                # scaled by the season count, since RescanSeries re-reads the
+                # whole series and more seasons take longer.
                 command_id = self._rescan_commands.get(f"{arr_instance}:{item_id}")
                 if command_id:
+                    timeout = self._rescan_timeout_for(
+                        is_movie, item.get("season_count", 0), base_timeout, max_timeout
+                    )
                     await self.arr.wait_for_command(
                         arr_instance, command_id, timeout, label="rescan", log_callback=job.log
                     )
