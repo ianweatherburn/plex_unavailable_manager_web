@@ -62,7 +62,7 @@ def _require_auth_json(request: Request):
 async def login_form(request: Request):
     if _authed(request):
         return RedirectResponse("/", status_code=303)
-    return templates.TemplateResponse(request, "login.html", {"error": None})
+    return templates.TemplateResponse(request, "login.html", {"error": None, "version": __version__})
 
 
 @app.post("/login", response_class=HTMLResponse)
@@ -71,12 +71,14 @@ async def login_submit(request: Request, password: str = Form("")):
         return templates.TemplateResponse(
             request,
             "login.html",
-            {"error": "No APP_PASSWORD is configured on the server. Set it in .env and restart."},
+            {"error": "No APP_PASSWORD is configured on the server. Set it in .env and restart.",
+             "version": __version__},
             status_code=500,
         )
     if not auth.check_password(password, config.app_password):
         return templates.TemplateResponse(
-            request, "login.html", {"error": "Incorrect password."}, status_code=401
+            request, "login.html",
+            {"error": "Incorrect password.", "version": __version__}, status_code=401
         )
     token = auth.make_session_token(config.session_secret)
     resp = RedirectResponse("/", status_code=303)
@@ -124,12 +126,30 @@ async def status(request: Request):
     guard = _require_auth_json(request)
     if guard:
         return guard
+    # Verify the Plex server is actually reachable (catches a server that went
+    # down since we connected). Skip the live ping while a job is running to
+    # avoid extra load; trust the last-known state then.
+    if not manager.is_busy():
+        await manager.check_connection()
     return {
         "ok": True,
         "connected": manager.connected,
         "connection_error": manager.connection_error,
         "busy": manager.is_busy(),
         "pending_arr_search": manager.pending_arr_count(),
+    }
+
+
+@app.post("/api/reconnect")
+async def reconnect(request: Request):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    ok = await manager.reconnect()
+    return {
+        "ok": ok,
+        "connected": manager.connected,
+        "connection_error": manager.connection_error,
     }
 
 

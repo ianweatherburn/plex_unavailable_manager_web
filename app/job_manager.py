@@ -107,6 +107,33 @@ class JobManager:
             self.connection_error = str(e)
             return False
 
+    async def reconnect(self) -> bool:
+        """Force a fresh Plex connection attempt, even if we currently believe we
+        are connected. Used by the UI's reconnect button after the Plex server
+        has gone down and come back. Drops the stale handle and re-attempts.
+        """
+        self.connected = False
+        self.plex = None
+        self.connection_error = None
+        return await self.connect()
+
+    async def check_connection(self) -> bool:
+        """Verify the Plex server is actually reachable right now, updating
+        ``connected``/``connection_error`` to reflect reality. This catches a
+        server that has gone down since we connected (a stale handle can still
+        look 'connected'). Never raises.
+        """
+        if not self.plex:
+            self.connected = False
+            return False
+        alive = await asyncio.to_thread(self.plex.ping)
+        self.connected = alive
+        if not alive and not self.connection_error:
+            self.connection_error = "Plex server is not responding."
+        elif alive:
+            self.connection_error = None
+        return alive
+
     # ── Library loading ───────────────────────────────────────────────
 
     async def load_libraries(self, media_type: str) -> dict:
@@ -261,22 +288,19 @@ class JobManager:
         """Translate a UI selection into ScanTarget objects.
 
         selection = {
-          "mode": "all" | "items",
-          "item_ids": [...],          # when mode == "items"
+          "mode": "items",           # always item-based now
+          "item_ids": [...],          # the exact ids to scan
           "season_id": "all"|"<id>",  # shows only, single-show scans
         }
+
+        Note: there is deliberately no "scan the whole library" branch. The
+        client always sends the explicit set of ids to scan, including for its
+        "All" checkbox (which sends every id currently visible under the active
+        filter). This is a safety measure: a stale/old client that somehow asked
+        to scan everything gets "No items selected" instead of silently scanning
+        (and potentially later purging) the entire library.
         """
         targets: List[ScanTarget] = []
-
-        if selection.get("mode") == "all":
-            for it in self.get_all_cached(media_type):
-                targets.append(ScanTarget(
-                    plex_obj=it["plex_obj"],
-                    library_section=it["section"],
-                    library_name=it["library_name"],
-                    display_title=it["title"],
-                ))
-            return targets, None
 
         item_ids = selection.get("item_ids", [])
         if not item_ids:
