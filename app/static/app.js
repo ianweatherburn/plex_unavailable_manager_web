@@ -195,16 +195,22 @@
       updateSelectionCount();
       return;
     }
+    // Build rows as non-label divs. The checkbox is a visual indicator only
+    // (pointer-events disabled); a single click handler on the row drives
+    // selection. This avoids the label+checkbox double-toggle that could select
+    // then immediately deselect an item.
     const frag = document.createDocumentFragment();
     for (const it of items) {
-      const row = document.createElement("label");
+      const row = document.createElement("div");
       row.className = "media-row" + (state.selected.has(it.id) ? " is-selected" : "");
+      row.dataset.id = it.id;
+      row.setAttribute("role", "checkbox");
+      row.setAttribute("aria-checked", state.selected.has(it.id) ? "true" : "false");
+      row.setAttribute("tabindex", "0");
       row.innerHTML = `
-        <input type="checkbox" ${state.selected.has(it.id) ? "checked" : ""} data-id="${it.id}" />
+        <input type="checkbox" tabindex="-1" ${state.selected.has(it.id) ? "checked" : ""} />
         <span class="media-row__text">${escapeHtml(it.title)}${it.year ? ` <span class="media-row__lib">(${it.year})</span>` : ""}
           <span class="media-row__lib">· ${escapeHtml(it.library_name)}</span></span>`;
-      const cb = row.querySelector("input");
-      cb.addEventListener("change", () => toggleItem(it.id, cb.checked));
       frag.appendChild(row);
     }
     el.mediaList.innerHTML = "";
@@ -212,14 +218,39 @@
     updateSelectionCount();
   }
 
+  // Single delegated handler for the whole media list (one listener regardless
+  // of item count, which keeps large movie libraries fast). Toggles selection
+  // for the clicked row exactly once.
+  function onMediaListActivate(id) {
+    const willSelect = !state.selected.has(id);
+    toggleItem(id, willSelect);
+  }
+  el.mediaList.addEventListener("click", (e) => {
+    const row = e.target.closest(".media-row");
+    if (!row || !row.dataset.id) return;
+    onMediaListActivate(row.dataset.id);
+  });
+  el.mediaList.addEventListener("keydown", (e) => {
+    if (e.key !== " " && e.key !== "Enter") return;
+    const row = e.target.closest(".media-row");
+    if (!row || !row.dataset.id) return;
+    e.preventDefault();
+    onMediaListActivate(row.dataset.id);
+  });
+
   function toggleItem(id, checked) {
     // Selecting an individual item clears the "All" pseudo-selection.
     if (state.allSelected) { state.allSelected = false; el.selectAll.checked = false; }
     if (checked) state.selected.add(id); else state.selected.delete(id);
 
-    // Re-render selection highlight on this row only
-    const row = el.mediaList.querySelector(`input[data-id="${CSS.escape(id)}"]`)?.closest(".media-row");
-    if (row) row.classList.toggle("is-selected", checked);
+    // Update just this row's visual state (no full re-render).
+    const row = el.mediaList.querySelector(`.media-row[data-id="${CSS.escape(id)}"]`);
+    if (row) {
+      row.classList.toggle("is-selected", checked);
+      row.setAttribute("aria-checked", checked ? "true" : "false");
+      const cb = row.querySelector("input");
+      if (cb) cb.checked = checked;
+    }
 
     // Seasons: load when exactly one show is individually selected
     if (!isMovies()) {
@@ -298,8 +329,21 @@
     clearTimeout(searchTimer);
     searchTimer = setTimeout(onSearchChanged, 200);
   });
+  // Cmd/Ctrl+Backspace clears the whole filter (not just cursor-to-start).
+  el.search.addEventListener("keydown", (e) => {
+    if (e.key === "Backspace" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      if (el.search.value !== "") {
+        el.search.value = "";
+        clearTimeout(searchTimer);
+        if (lastSearchValue !== "") { lastSearchValue = ""; clearSelection(); }
+        else { renderMediaList(); }
+      }
+    }
+  });
   el.clearSearch.addEventListener("click", () => {
     el.search.value = "";
+    clearTimeout(searchTimer);
     if (lastSearchValue !== "") { lastSearchValue = ""; clearSelection(); }
     else { renderMediaList(); }
     el.search.focus();
@@ -316,7 +360,16 @@
   // ── Build scan selection payload ────────────────────────
   function buildScanPayload() {
     if (state.allSelected) {
-      return { media_type: state.mediaType, mode: "all", item_ids: [], season_id: "all" };
+      // "All" means all items CURRENTLY VISIBLE under the active filter, not the
+      // entire library. Send them as explicit ids so a filtered "All" only scans
+      // the filtered results.
+      const ids = visibleItems().map((it) => it.id);
+      return {
+        media_type: state.mediaType,
+        mode: "items",
+        item_ids: ids,
+        season_id: (!isMovies() && ids.length === 1) ? state.selectedSeason : "all",
+      };
     }
     const ids = [...state.selected];
     return {
@@ -612,19 +665,54 @@
     });
   }
 
-  // ── Status polling (connection pill) ────────────────────
+  // ── Status polling + reconnect (connection pill) ────────
+  function applyConnState(connected) {
+    el.connPill.className = "pill " + (connected ? "pill--ok" : "pill--bad pill--action");
+    el.connText.textContent = connected ? "Connected" : "Disconnected";
+    el.connPill.title = connected ? "Connected to Plex" : "Disconnected — tap to reconnect";
+  }
+
   async function refreshStatus() {
     try {
       const r = await fetch("/api/status");
       if (!r.ok) return;
       const d = await r.json();
-      el.connPill.className = "pill " + (d.connected ? "pill--ok" : "pill--bad");
-      el.connText.textContent = d.connected ? "Connected" : "Disconnected";
+      // Don't stomp on the pill while a manual reconnect is in flight.
+      if (!el.connPill.disabled) applyConnState(!!d.connected);
       if (typeof d.pending_arr_search === "number" && !state.busy) {
         state.pendingArr = d.pending_arr_search; updateArrBtn();
       }
     } catch (_) {}
   }
+
+  // Tapping the pill while disconnected forces a fresh Plex connection attempt.
+  async function doReconnect() {
+    if (el.connPill.disabled) return;
+    el.connPill.disabled = true;
+    el.connText.textContent = "Reconnecting…";
+    logLine("[INFO] Attempting to reconnect to Plex…");
+    try {
+      const { data } = await api("/api/reconnect");
+      const connected = !!(data && data.connected);
+      applyConnState(connected);
+      if (connected) {
+        logLine("[OK] Reconnected to Plex.");
+        // Reload the current library now that we're back.
+        loadLibrary();
+      } else {
+        logLine(`[ERROR] Reconnect failed: ${(data && data.connection_error) || "Plex still unreachable."}`);
+      }
+    } catch (e) {
+      applyConnState(false);
+      logLine("[ERROR] Reconnect request failed.");
+    } finally {
+      el.connPill.disabled = false;
+    }
+  }
+  el.connPill.addEventListener("click", () => {
+    // Only meaningful when disconnected; a connected pill click re-verifies too.
+    doReconnect();
+  });
 
   // ── Utils ───────────────────────────────────────────────
   function escapeHtml(s) {

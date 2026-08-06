@@ -29,10 +29,11 @@
     </div>
 
     <div class="topbar__status">
-      <span id="conn-pill" class="pill {{ 'pill--ok' if connected else 'pill--bad' }}">
+      <button id="conn-pill" type="button" class="pill {{ 'pill--ok' if connected else 'pill--bad pill--action' }}"
+              title="{{ 'Connected to Plex' if connected else 'Disconnected — tap to reconnect' }}">
         <span class="pill__dot"></span>
         <span id="conn-text">{{ 'Connected' if connected else 'Disconnected' }}</span>
-      </span>
+      </button>
     </div>
 
     <div class="topbar__controls">
