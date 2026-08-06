@@ -188,6 +188,14 @@
     return state.items.filter((it) => it.display_string.toLowerCase().includes(q));
   }
 
+  // Cap how many rows we build at once. Large libraries (movies OR TV shows) can
+  // hold several thousand items; rendering them all as DOM nodes on every filter
+  // keystroke blocks the main thread and makes typing feel laggy. This path is
+  // shared by both media types, so the cap applies equally to movies and shows.
+  // The user filters to narrow down anyway, so we render the first slice and
+  // show a hint.
+  const MAX_RENDERED_ROWS = 300;
+
   function renderMediaList() {
     const items = visibleItems();
     if (!items.length) {
@@ -195,32 +203,31 @@
       updateSelectionCount();
       return;
     }
-    // Build rows as non-label divs. The checkbox is a visual indicator only
-    // (pointer-events disabled); a single click handler on the row drives
-    // selection. This avoids the label+checkbox double-toggle that could select
-    // then immediately deselect an item.
-    const frag = document.createDocumentFragment();
-    for (const it of items) {
-      const row = document.createElement("div");
-      row.className = "media-row" + (state.selected.has(it.id) ? " is-selected" : "");
-      row.dataset.id = it.id;
-      row.setAttribute("role", "checkbox");
-      row.setAttribute("aria-checked", state.selected.has(it.id) ? "true" : "false");
-      row.setAttribute("tabindex", "0");
-      row.innerHTML = `
-        <input type="checkbox" tabindex="-1" ${state.selected.has(it.id) ? "checked" : ""} />
-        <span class="media-row__text">${escapeHtml(it.title)}${it.year ? ` <span class="media-row__lib">(${it.year})</span>` : ""}
-          <span class="media-row__lib">· ${escapeHtml(it.library_name)}</span></span>`;
-      frag.appendChild(row);
+    const shown = items.length > MAX_RENDERED_ROWS ? items.slice(0, MAX_RENDERED_ROWS) : items;
+    // Build the list as a single HTML string (much faster than creating and
+    // appending thousands of nodes individually), then parse once.
+    let html = "";
+    for (const it of shown) {
+      const sel = state.selected.has(it.id);
+      html +=
+        `<div class="media-row${sel ? " is-selected" : ""}" data-id="${escapeHtml(it.id)}" role="checkbox" aria-checked="${sel ? "true" : "false"}" tabindex="0">` +
+        `<input type="checkbox" tabindex="-1"${sel ? " checked" : ""} />` +
+        `<span class="media-row__text">${escapeHtml(it.title)}` +
+        (it.year ? ` <span class="media-row__lib">(${escapeHtml(String(it.year))})</span>` : "") +
+        ` <span class="media-row__lib">· ${escapeHtml(it.library_name)}</span></span></div>`;
     }
-    el.mediaList.innerHTML = "";
-    el.mediaList.appendChild(frag);
+    if (items.length > MAX_RENDERED_ROWS) {
+      html +=
+        `<div class="media-more">Showing ${MAX_RENDERED_ROWS} of ${items.length}. ` +
+        `Type to narrow the results.</div>`;
+    }
+    el.mediaList.innerHTML = html;
     updateSelectionCount();
   }
 
   // Single delegated handler for the whole media list (one listener regardless
-  // of item count, which keeps large movie libraries fast). Toggles selection
-  // for the clicked row exactly once.
+  // of item count, which keeps large libraries — movies and shows alike — fast).
+  // Toggles selection for the clicked row exactly once.
   function onMediaListActivate(id) {
     const willSelect = !state.selected.has(id);
     toggleItem(id, willSelect);
@@ -327,7 +334,7 @@
   }
   el.search.addEventListener("input", () => {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(onSearchChanged, 200);
+    searchTimer = setTimeout(onSearchChanged, 250);
   });
   // Cmd/Ctrl+Backspace clears the whole filter (not just cursor-to-start).
   el.search.addEventListener("keydown", (e) => {
