@@ -19,6 +19,7 @@ import os
 import time
 import uuid
 import asyncio
+import logging
 from typing import Dict, List, Optional, Any
 
 from core.config import Config
@@ -26,6 +27,8 @@ from core.plex_handler import PlexHandler
 from core.arr_handler import ArrHandler
 from core.pushover import PushoverClient
 from models.types import ScanTarget
+
+logger = logging.getLogger("pum.jobs")
 
 
 class Job:
@@ -107,10 +110,12 @@ class JobManager:
             )
             self.connected = True
             self.connection_error = None
+            logger.info("Connected to Plex at %s", self.config.plex_url)
             return True
         except Exception as e:
             self.connected = False
             self.connection_error = str(e)
+            logger.error("Plex connection failed: %s", e)
             return False
 
     async def reconnect(self) -> bool:
@@ -260,6 +265,7 @@ class JobManager:
     def new_job(self, kind: str) -> Job:
         job = Job(uuid.uuid4().hex, kind)
         self._jobs[job.id] = job
+        logger.info("Job started: %s (%s)", kind, job.id)
         return job
 
     def get_job(self, job_id: str) -> Optional[Job]:
@@ -270,6 +276,7 @@ class JobManager:
         job.queue.put_nowait({"event": "done", "data": {"kind": job.kind}})
         if self._active_job is job:
             self._active_job = None
+        logger.info("Job finished: %s (%s)", job.kind, job.id)
 
     # ── Scan ──────────────────────────────────────────────────────────
 

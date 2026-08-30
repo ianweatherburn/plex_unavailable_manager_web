@@ -164,6 +164,14 @@ class Config:
         self._pushover_user_key = os.environ.get("PUSHOVER_USER_KEY", "")
         self._pushover_app_token = os.environ.get("PUSHOVER_APP_TOKEN", "")
 
+        # Logging (container / stdout verbosity only; does not affect the
+        # per-job activity log shown in the browser).
+        raw_level = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
+        valid_levels = ("DEBUG", "INFO", "WARNING", "ERROR")
+        self._log_level = raw_level if raw_level in valid_levels else "INFO"
+        # Remember if the supplied value was invalid, so startup can warn.
+        self._log_level_invalid = bool(raw_level) and raw_level not in valid_levels
+
     # ── Plex ──────────────────────────────────────────────────────────
     @property
     def plex_url(self) -> str:
@@ -265,6 +273,16 @@ class Config:
     def pushover_app_token(self) -> str:
         return self._pushover_app_token
 
+    # ── Logging ───────────────────────────────────────────────────
+    @property
+    def log_level(self) -> str:
+        """Container/stdout log level: one of DEBUG, INFO, WARNING, ERROR."""
+        return self._log_level
+
+    @property
+    def log_level_invalid(self) -> bool:
+        return self._log_level_invalid
+
     # ── Validation ────────────────────────────────────────────────────
     def validation_errors(self) -> List[str]:
         """Return a list of human-readable configuration problems (empty if OK)."""
@@ -276,3 +294,89 @@ class Config:
         if not self._app_password:
             errors.append("APP_PASSWORD is not set (the web UI would be unprotected).")
         return errors
+
+    # ── Startup summary ───────────────────────────────────────────────
+    @staticmethod
+    def _secret_state(value: str) -> str:
+        """Presence indicator for a secret — never the value itself."""
+        return "<set>" if (value and str(value).strip()) else "<not set>"
+
+    def startup_summary(self, version: str) -> List[str]:
+        """Build the startup log banner: version + all NON-SECRET settings.
+
+        Secrets (tokens, API keys, password, session secret) are shown only as a
+        presence indicator (``<set>``/``<not set>``), never as their value. The
+        list of what's safe to print is explicit; anything not listed here is,
+        by omission, not printed — so a secret added later can't leak by default.
+        """
+        L: List[str] = []
+        L.append("=" * 60)
+        L.append(f"  Plex Unavailable Manager — v{version}")
+        L.append("=" * 60)
+
+        L.append("Plex:")
+        L.append(f"  PLEX_URL                       = {self.plex_url}")
+        L.append(f"  PLEX_TOKEN                     = {self._secret_state(self._plex_token)}")
+        L.append(f"  PLEX_TIMEOUT                   = {self._plex_timeout}")
+
+        L.append("Scanning strategy:")
+        L.append(f"  SCAN_USE_LOCAL_FILECHECK       = {self._scan_use_local_filecheck}")
+        L.append(f"  SCAN_FILECHECK_TIMEOUT         = {self._scan_filecheck_timeout}")
+        L.append(f"  SCAN_CHECK_ZERO_BYTE           = {self._scan_check_zero_byte}")
+
+        L.append("Behaviour:")
+        L.append(f"  DEFAULT_DRY_RUN                = {self._default_dry_run}")
+        L.append(f"  DEFAULT_TYPE                   = {self._default_type}")
+        L.append(f"  UPDATE_LIBRARY_BEFORE_SCANNING = {self._update_library_before_scanning}")
+        L.append(f"  PLEX_SCAN_TIMEOUT              = {self._plex_scan_timeout}")
+        L.append(f"  REFRESH_ARR_AFTER_PURGE        = {self._refresh_arr_after_purge}")
+        L.append(f"  SEARCH_AFTER_PURGE_MODE        = {self._search_after_purge_mode}")
+        L.append(f"  SEARCH_RATE_LIMIT_SECONDS      = {self._search_rate_limit_seconds}")
+        L.append(f"  ARR_RESCAN_TIMEOUT             = {self._arr_rescan_timeout}")
+        L.append(f"  ARR_RESCAN_TIMEOUT_MAX         = {self._arr_rescan_timeout_max}")
+
+        L.append("Libraries:")
+        L.append(f"  MOVIE_LIBRARIES               = {', '.join(self._movie_libraries) or '(none)'}")
+        L.append(f"  TV_LIBRARIES                  = {', '.join(self._tv_libraries) or '(none)'}")
+        mapping_str = ", ".join(f"{k}={v}" for k, v in self._library_mappings.items()) or "(none)"
+        L.append(f"  LIBRARY_MAPPINGS              = {mapping_str}")
+
+        L.append("ARR instances (url shown, api key presence only):")
+        for name in ("radarr", "radarr4k", "sonarr", "sonarr4k"):
+            cfg = self._arr_config.get(name, {})
+            url = cfg.get("url") or "(not configured)"
+            key_state = self._secret_state(cfg.get("api_key", ""))
+            L.append(f"  {name:<9} url = {url}  |  api key = {key_state}")
+
+        L.append("Web:")
+        L.append(f"  PORT                          = {self._port}")
+        L.append(f"  APP_PASSWORD                  = {self._secret_state(self._app_password)}")
+        # SESSION_SECRET: distinguish 'provided' from 'auto-generated at startup'.
+        session_env = os.environ.get("SESSION_SECRET", "")
+        L.append(f"  SESSION_SECRET                = "
+                 f"{'<set>' if session_env.strip() else '<auto-generated>'}")
+        log_note = "  (invalid value supplied; defaulted to INFO)" if self._log_level_invalid else ""
+        L.append(f"  LOG_LEVEL                     = {self._log_level}{log_note}")
+
+        L.append("Pushover:")
+        L.append(f"  PUSHOVER_USER_KEY             = {self._secret_state(self._pushover_user_key)}")
+        L.append(f"  PUSHOVER_APP_TOKEN            = {self._secret_state(self._pushover_app_token)}")
+
+        # Volume mapping is used by docker-compose, not read by the app, but it's
+        # useful context and non-secret.
+        media_host = os.environ.get("MEDIA_HOST_PATH", "(unset)")
+        media_container = os.environ.get("MEDIA_CONTAINER_PATH", "(unset)")
+        L.append("Media volume (from compose env):")
+        L.append(f"  MEDIA_HOST_PATH               = {media_host}")
+        L.append(f"  MEDIA_CONTAINER_PATH          = {media_container}")
+        L.append(f"  PUID                          = {os.environ.get('PUID', '(unset)')}")
+        L.append(f"  PGID                          = {os.environ.get('PGID', '(unset)')}")
+
+        errors = self.validation_errors()
+        if errors:
+            L.append("Configuration warnings:")
+            for e in errors:
+                L.append(f"  [WARN] {e}")
+
+        L.append("=" * 60)
+        return L

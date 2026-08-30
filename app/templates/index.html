@@ -8,7 +8,7 @@
 
   <!-- ── Header ─────────────────────────────────────────────── -->
   <header class="topbar">
-    <div class="topbar__brand" title="Plex Unavailable Manager v{{ version }}">
+    <div class="topbar__brand">
       <span class="brand-mark" aria-hidden="true">
         <svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" focusable="false">
           <rect x="13" y="9" width="38" height="46" rx="5" fill="none" stroke="currentColor" stroke-width="4"/>
@@ -23,7 +23,7 @@
         </svg>
       </span>
       <div class="brand-text">
-        <span class="brand-title">Plex Unavailable Manager</span>
+        <span class="brand-title">Plex Unavailable Manager{% if version %} {{ version }}{% endif %}</span>
         <span class="brand-host">{{ plex_url }}</span>
       </div>
     </div>

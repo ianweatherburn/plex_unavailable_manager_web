@@ -20,6 +20,7 @@ core logic feeds via ``log_callback``; the SSE endpoint drains it.
 
 import json
 import asyncio
+import logging
 from pathlib import Path
 
 from fastapi import FastAPI, Request, Form, Body
@@ -37,6 +38,22 @@ from app.version import __version__
 BASE_DIR = Path(__file__).resolve().parent
 
 config = Config()
+
+# Configure container/stdout logging to the level from LOG_LEVEL (INFO default).
+# This governs container diagnostics only; the per-job activity log shown in the
+# browser is separate and unaffected.
+logging.basicConfig(
+    level=getattr(logging, config.log_level, logging.INFO),
+    format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger("pum")
+
+# Startup banner: version + non-secret settings, at INFO so it shows at INFO and
+# above. Secrets are shown as presence only (see Config.startup_summary).
+for _line in config.startup_summary(__version__):
+    logger.info(_line)
+
 manager = JobManager(config)
 
 app = FastAPI(title="Plex Unavailable Manager", docs_url=None, redoc_url=None)
