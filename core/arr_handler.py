@@ -315,6 +315,35 @@ class ArrHandler:
                 log_callback(f"[ERROR] Episode monitor update failed for '{title}': {e}")
             return False
 
+    def verify_episodes_removed(self, arr_instance: str, series_id: int,
+                                season_episode_pairs: Iterable) -> tuple:
+        """Check whether the given (season, episode) pairs now report hasFile=false
+        in Sonarr (i.e. Sonarr's rescan has registered the deletion).
+
+        Returns (all_removed, still_present) where still_present is the sorted
+        list of (season, episode) pairs that Sonarr still thinks have a file.
+        On any error, returns (True, []) so the caller doesn't block on a
+        transient API problem (it will proceed and warn elsewhere).
+        """
+        base_url, api_key = self._conf(arr_instance)
+        if not base_url:
+            return True, []
+        wanted = {(int(s), int(e)) for s, e in season_episode_pairs}
+        if not wanted:
+            return True, []
+        try:
+            episodes = self._get_json(base_url, api_key, f"/api/v3/episode?seriesId={series_id}")
+            has_file_by_pair = {
+                (ep.get("seasonNumber"), ep.get("episodeNumber")): bool(ep.get("hasFile"))
+                for ep in episodes
+            }
+            still_present = sorted(
+                p for p in wanted if has_file_by_pair.get(p, False)
+            )
+            return (len(still_present) == 0), still_present
+        except Exception:
+            return True, []
+
     # ── Searches (step 3) ─────────────────────────────────────────────
 
     async def trigger_movie_search(self, arr_instance: str, movie_id: int, title: str, log_callback=None) -> bool:

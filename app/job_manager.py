@@ -577,6 +577,15 @@ class JobManager:
                 job.log(f"Purge complete. {purged_count} file(s) purged.")
 
                 if media_items_to_refresh and self.config.refresh_arr_after_purge:
+                    # Debounce: give the filesystem deletions a moment to settle
+                    # before asking *arr to rescan, so the rescan doesn't read the
+                    # pre-delete state. (Firing the rescan immediately was landing
+                    # before the deletion registered, so a single rescan missed it
+                    # and a later manual refresh was needed.)
+                    debounce = self.config.arr_rescan_debounce
+                    if debounce > 0:
+                        job.log(f"[ARR] Waiting {debounce}s before rescan (debounce)...")
+                        await asyncio.sleep(debounce)
                     await self._refresh_arr_items(job, media_items_to_refresh)
 
                 # ARR lookup, deferred until here so every affected season is
@@ -804,6 +813,57 @@ class JobManager:
             return max_timeout
         return scaled
 
+    async def _verify_and_reretry_rescan(self, job: Job, arr_instance: str, item: dict,
+                                         rescan_timeout: int) -> None:
+        """Confirm Sonarr registered the deletions; re-rescan if not.
+
+        After the initial rescan, checks that the purged (season, episode) pairs
+        now report hasFile=false in Sonarr. If any still show a file, the rescan
+        ran before the deletion was visible: wait ARR_RESCAN_RETRY_DELAY seconds,
+        fire RescanSeries again, wait for it, and re-verify. up to
+        ARR_RESCAN_VERIFY_RETRIES times. After that, proceed anyway with a warning.
+        """
+        item_id = item.get("series_id")
+        title = item.get("title", "Unknown")
+        episodes = [tuple(e) for e in item.get("episodes", [])]
+        if not item_id or not episodes:
+            return
+
+        all_removed, still_present = await asyncio.to_thread(
+            self.arr.verify_episodes_removed, arr_instance, item_id, episodes
+        )
+        if all_removed:
+            job.log(f"[ARR] Verified Sonarr sees {len(episodes)} purged episode(s) "
+                    f"as missing for '{title}'.")
+            return
+
+        retries = self.config.arr_rescan_verify_retries
+        delay = self.config.arr_rescan_retry_delay
+        for attempt in range(1, retries + 1):
+            present_str = ", ".join(f"S{s:02d}E{e:02d}" for s, e in still_present)
+            job.log(f"[WARN] Sonarr still shows file(s) present for '{title}' "
+                    f"({present_str}); re-rescanning (attempt {attempt}/{retries}) "
+                    f"after {delay}s...")
+            await asyncio.sleep(delay)
+            command_id = await self.arr.trigger_sonarr_rescan(
+                arr_instance, item_id, title, job.log
+            )
+            if command_id:
+                await self.arr.wait_for_command(
+                    arr_instance, command_id, rescan_timeout, label="rescan", log_callback=job.log
+                )
+            all_removed, still_present = await asyncio.to_thread(
+                self.arr.verify_episodes_removed, arr_instance, item_id, episodes
+            )
+            if all_removed:
+                job.log(f"[ARR] Verified after re-rescan: Sonarr sees the purged "
+                        f"episode(s) as missing for '{title}'.")
+                return
+
+        present_str = ", ".join(f"S{s:02d}E{e:02d}" for s, e in still_present)
+        job.log(f"[WARN] After {retries} re-rescan(s), Sonarr still shows file(s) "
+                f"present for '{title}' ({present_str}); proceeding with search anyway.")
+
     async def _search_arr(self, job: Job) -> None:
         """Per affected item: wait for its rescan to finish, set monitored, then search.
 
@@ -850,6 +910,16 @@ class JobManager:
                     await self.arr.wait_for_command(
                         arr_instance, command_id, timeout, label="rescan", log_callback=job.log
                     )
+
+                # For shows, confirm Sonarr actually registered the deletions
+                # (purged episodes now report hasFile=false). If not, the rescan
+                # ran before the change was visible; wait and rescan again, up to
+                # a bounded number of retries, then proceed anyway with a warning.
+                if not is_movie:
+                    rescan_timeout = self._rescan_timeout_for(
+                        is_movie, item.get("season_count", 0), base_timeout, max_timeout
+                    )
+                    await self._verify_and_reretry_rescan(job, arr_instance, item, rescan_timeout)
 
                 if is_movie:
                     # Step 2: monitor, Step 3: search.

@@ -119,6 +119,14 @@ class Config:
         # Upper cap for the per-show scaled rescan timeout (shows multiply the
         # base timeout by their season count; this caps the result).
         self._arr_rescan_timeout_max = _get_int("ARR_RESCAN_TIMEOUT_MAX", 600)
+        # Debounce (seconds) between the filesystem deletes and the first *arr
+        # rescan, so the rescan doesn't run before the deletion has settled.
+        self._arr_rescan_debounce = _get_int("ARR_RESCAN_DEBOUNCE", 5)
+        # After a rescan completes, verify (Sonarr) that the purged episodes now
+        # report hasFile=false. If not, wait this many seconds and rescan again,
+        # up to ARR_RESCAN_VERIFY_RETRIES times. Then proceed anyway with a warning.
+        self._arr_rescan_verify_retries = _get_int("ARR_RESCAN_VERIFY_RETRIES", 2)
+        self._arr_rescan_retry_delay = _get_int("ARR_RESCAN_RETRY_DELAY", 5)
 
         # Libraries
         self._movie_libraries = _get_list("MOVIE_LIBRARIES", ["Movies", "Movies 4K"])
@@ -234,6 +242,18 @@ class Config:
     def arr_rescan_timeout_max(self) -> int:
         return self._arr_rescan_timeout_max
 
+    @property
+    def arr_rescan_debounce(self) -> int:
+        return self._arr_rescan_debounce
+
+    @property
+    def arr_rescan_verify_retries(self) -> int:
+        return self._arr_rescan_verify_retries
+
+    @property
+    def arr_rescan_retry_delay(self) -> int:
+        return self._arr_rescan_retry_delay
+
     # ── Libraries ─────────────────────────────────────────────────────
     @property
     def movie_libraries(self) -> List[str]:
@@ -334,6 +354,9 @@ class Config:
         L.append(f"  SEARCH_RATE_LIMIT_SECONDS      = {self._search_rate_limit_seconds}")
         L.append(f"  ARR_RESCAN_TIMEOUT             = {self._arr_rescan_timeout}")
         L.append(f"  ARR_RESCAN_TIMEOUT_MAX         = {self._arr_rescan_timeout_max}")
+        L.append(f"  ARR_RESCAN_DEBOUNCE            = {self._arr_rescan_debounce}")
+        L.append(f"  ARR_RESCAN_VERIFY_RETRIES      = {self._arr_rescan_verify_retries}")
+        L.append(f"  ARR_RESCAN_RETRY_DELAY         = {self._arr_rescan_retry_delay}")
 
         L.append("Libraries:")
         L.append(f"  MOVIE_LIBRARIES               = {', '.join(self._movie_libraries) or '(none)'}")
