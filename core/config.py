@@ -86,6 +86,24 @@ class Config:
         # Plex
         self._plex_url = os.environ.get("PLEX_URL", "http://localhost:32400")
         self._plex_token = os.environ.get("PLEX_TOKEN", "")
+        # HTTP timeout (seconds) for the plexapi client. The library default is
+        # 30s; a single slow request (e.g. a metadata reload) can exceed that.
+        self._plex_timeout = _get_int("PLEX_TIMEOUT", 120)
+
+        # Scanning strategy
+        # Prefer a fast LOCAL filesystem check (does the symlink resolve?) over
+        # Plex's slow server-side checkFiles=True. For symlink-to-WebDAV setups,
+        # checkFiles forces Plex to stat every target through the remote mount,
+        # which is slow and times out. A dangling symlink is detectable locally
+        # and instantly. If the local check errors/times out for an item, we fall
+        # back to Plex's availability flags for that item.
+        self._scan_use_local_filecheck = _get_bool("SCAN_USE_LOCAL_FILECHECK", True)
+        # Per-file bound (seconds) for the local check, so a healthy-but-slow
+        # file on the mount can't stall the whole scan.
+        self._scan_filecheck_timeout = _get_int("SCAN_FILECHECK_TIMEOUT", 5)
+        # Also treat zero-byte files as broken (off by default: dangling/missing
+        # target only, and getsize on a present file may touch the remote).
+        self._scan_check_zero_byte = _get_bool("SCAN_CHECK_ZERO_BYTE", False)
 
         # Behaviour
         self._default_dry_run = _get_bool("DEFAULT_DRY_RUN", True)
@@ -154,6 +172,22 @@ class Config:
     @property
     def plex_token(self) -> str:
         return self._plex_token
+
+    @property
+    def plex_timeout(self) -> int:
+        return self._plex_timeout
+
+    @property
+    def scan_use_local_filecheck(self) -> bool:
+        return self._scan_use_local_filecheck
+
+    @property
+    def scan_filecheck_timeout(self) -> int:
+        return self._scan_filecheck_timeout
+
+    @property
+    def scan_check_zero_byte(self) -> bool:
+        return self._scan_check_zero_byte
 
     # ── Behaviour ─────────────────────────────────────────────────────
     @property

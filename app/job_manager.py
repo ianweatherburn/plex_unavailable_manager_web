@@ -97,7 +97,13 @@ class JobManager:
             return True
         try:
             self.plex = await asyncio.to_thread(
-                PlexHandler, self.config.plex_url, self.config.plex_token
+                PlexHandler,
+                self.config.plex_url,
+                self.config.plex_token,
+                self.config.plex_timeout,
+                self.config.scan_use_local_filecheck,
+                self.config.scan_filecheck_timeout,
+                self.config.scan_check_zero_byte,
             )
             self.connected = True
             self.connection_error = None
@@ -379,7 +385,7 @@ class JobManager:
                 job.log(f"[WARN] Library update failed for {target.display_title}, continuing...")
 
         broken_files = await asyncio.to_thread(
-            self.plex.scan_item_for_broken_files, target.plex_obj
+            self.plex.scan_item_for_broken_files, target.plex_obj, job.log
         )
         for broken in broken_files:
             self._record_broken(target, broken, broken_payload,
@@ -418,7 +424,7 @@ class JobManager:
                     f"[{ep_idx}/{total_eps}] S{episode.seasonNumber:02d}E{episode.index:02d} - {episode.title}")
             await asyncio.sleep(0)
             broken_files = await asyncio.to_thread(
-                self.plex.scan_item_for_broken_files, episode
+                self.plex.scan_item_for_broken_files, episode, job.log
             )
             for broken in broken_files:
                 sn = broken["season_number"]
