@@ -179,37 +179,64 @@ class PlexHandler:
             return False
 
     def _local_file_broken(self, path: str) -> Optional[bool]:
-        """Local, bounded check for whether a file/symlink is broken.
+        """Local, bounded check for whether a symlink/file is *definitively* broken.
 
-        Returns True (broken), False (present/ok), or None if the check could not
-        be completed in time (so the caller can fall back to Plex's flags).
+        Returns:
+          True  -> positively confirmed broken (the target does not exist:
+                   a dangling symlink, or a missing file). ENOENT only.
+          False -> present and resolvable (healthy).
+          None  -> INCONCLUSIVE (any other error, or a timeout). The caller must
+                   NOT purge on None; it falls back to Plex's flags.
 
-        "Broken" = the path does not resolve (dangling symlink or missing file).
-        ``os.path.exists`` follows symlinks, so a dangling link returns False
-        quickly (resolution fails at the local directory level without touching
-        the remote). Optionally also treats zero-byte files as broken.
+        Why this is strict: ``os.path.exists()`` returns False for *any* failure
+        to resolve the target, not just genuine absence. On a WebDAV/remote mount
+        a transient error (permission blip, I/O timeout, momentary unavailability)
+        would then be misread as "broken" and a healthy file could be purged. To
+        avoid false positives we only report broken on a definitive ENOENT
+        (FileNotFoundError); every other error is inconclusive.
         """
         if not path:
             return None
 
-        def _check() -> bool:
-            # Missing target / dangling symlink -> broken.
-            if not os.path.exists(path):
+        def _check() -> Optional[bool]:
+            # 1) Does the link (or file) itself exist? lstat does NOT follow the
+            #    symlink, so this never touches the remote target.
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                # The path itself is gone entirely -> definitively broken.
                 return True
+            except OSError:
+                # Can't even stat the link -> inconclusive, don't purge.
+                return None
+
+            # 2) The link exists. Resolve the target, distinguishing "genuinely
+            #    gone" (ENOENT) from "some other error" (inconclusive).
+            try:
+                st = os.stat(path)  # follows the symlink
+            except FileNotFoundError:
+                # Dangling symlink: target confirmed absent -> broken.
+                return True
+            except OSError:
+                # Permission/I/O/timeout error resolving the target. We cannot
+                # confirm it's gone, so do NOT flag broken.
+                return None
+
+            # 3) Target resolved. Optionally treat a zero-byte file as broken,
+            #    but only when we could positively read its size.
             if self.check_zero_byte:
                 try:
-                    if os.path.getsize(path) == 0:
+                    if st.st_size == 0:
                         return True
-                except OSError:
-                    return True
+                except Exception:
+                    return None
             return False
 
         future = self._filecheck_pool.submit(_check)
         try:
             return future.result(timeout=self.filecheck_timeout)
         except FutureTimeoutError:
-            # Healthy-but-slow file (or a hanging mount). Don't block the scan;
-            # let the caller fall back to Plex's flags.
+            # Healthy-but-slow file (or a hanging mount): inconclusive, not broken.
             future.cancel()
             return None
         except Exception:
@@ -257,23 +284,57 @@ class PlexHandler:
             for media in media_item.media:
                 for part in media.parts:
                     if self._plex_flags_broken(part):
+                        if log_callback:
+                            log_callback(
+                                f"[SCAN] Broken (Plex checkFiles): '{part.file}'"
+                            )
                         broken_files.append(self._broken_record(media_item, media, part))
             return broken_files
 
+        # Track whether we've already done a real (checkFiles=True) reload for
+        # this item, so an inconclusive result triggers it at most once.
+        did_server_check = False
+
         for media in media_item.media:
             for part in media.parts:
-                verdict = self._local_file_broken(getattr(part, "file", None))
-                if verdict is None:
-                    # Local check inconclusive -> trust Plex's flags for this part.
+                file_path = getattr(part, "file", None)
+                verdict = self._local_file_broken(file_path)
+
+                if verdict is True:
+                    # Positively confirmed missing/dangling locally (ENOENT).
+                    if log_callback:
+                        log_callback(f"[SCAN] Broken (local: target missing): '{file_path}'")
+                    broken_files.append(self._broken_record(media_item, media, part))
+                    continue
+
+                if verdict is False:
+                    # Healthy: resolved fine. Nothing to do.
+                    continue
+
+                # verdict is None -> INCONCLUSIVE. Do a real Plex checkFiles=True
+                # for this item (once) and trust Plex's fresh flags, rather than
+                # deleting on an ambiguous local error.
+                if not did_server_check:
                     if log_callback:
                         log_callback(
-                            f"[WARN] Local file check timed out for "
-                            f"'{getattr(part, 'file', '?')}'; using Plex flags."
+                            f"[SCAN] Local check inconclusive for '{file_path}'; "
+                            f"running Plex checkFiles for this item..."
                         )
-                    is_broken = self._plex_flags_broken(part)
-                else:
-                    is_broken = verdict
-                if is_broken:
+                    try:
+                        media_item.reload(checkFiles=True)
+                        did_server_check = True
+                    except Exception as e:
+                        if log_callback:
+                            log_callback(
+                                f"[WARN] Plex checkFiles failed for '{file_path}' "
+                                f"({e}); leaving item as NOT broken."
+                            )
+                        # Cannot confirm -> do not flag (avoid false positive).
+                        continue
+
+                if self._plex_flags_broken(part):
+                    if log_callback:
+                        log_callback(f"[SCAN] Broken (Plex checkFiles): '{file_path}'")
                     broken_files.append(self._broken_record(media_item, media, part))
 
         return broken_files
