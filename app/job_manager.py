@@ -30,6 +30,37 @@ from models.types import ScanTarget
 
 logger = logging.getLogger("pum.jobs")
 
+# Activity-log line -> container log level. The UI activity log and the container
+# (stdout) log are the same stream of messages; LOG_LEVEL decides how much of it
+# reaches the container log. Every job.log() line is mirrored to Python logging
+# at a level chosen from its leading [TAG], so DEBUG shows everything the UI
+# shows, while INFO shows high-level progress plus warnings and errors.
+#
+#   ERROR   : [ERROR]
+#   WARNING : [WARN]
+#   DEBUG   : per-item operational detail ([SCAN], [ARR], [ARR-LOOKUP],
+#             [ARR-MONITOR], [ARR-SEARCH], [LIBRARY], [UPDATE], [WAIT],
+#             [DRY-RUN...], [DELETING...], [INFO...], [PUSHOVER], [OK])
+#   INFO    : everything else (job start/finish, phase headers, counts,
+#             [CANCELLED])
+_DEBUG_TAGS = (
+    "[SCAN]", "[ARR]", "[ARR-LOOKUP]", "[ARR-MONITOR]", "[ARR-SEARCH]",
+    "[LIBRARY]", "[UPDATE]", "[WAIT]", "[DRY-RUN", "[DELETING", "[INFO",
+    "[PUSHOVER]", "[OK]",
+)
+
+
+def _level_for_message(message: str) -> int:
+    """Pick a container-log level from an activity-log line's leading tag."""
+    m = message.lstrip()
+    if m.startswith("[ERROR]"):
+        return logging.ERROR
+    if m.startswith("[WARN]"):
+        return logging.WARNING
+    if any(m.startswith(tag) for tag in _DEBUG_TAGS):
+        return logging.DEBUG
+    return logging.INFO
+
 
 class Job:
     """A single long-running operation with its own SSE event queue."""
@@ -48,11 +79,18 @@ class Job:
     def log(self, message: str) -> None:
         """Synchronous log hook passed to core as ``log_callback``.
 
+        Two destinations from one call:
+          * the SSE queue -> the browser's Activity Log (always, unfiltered), and
+          * Python logging -> the container/stdout log, at a level derived from
+            the message's [TAG] so LOG_LEVEL controls how much appears there.
+
         Core methods call this from inside ``asyncio.to_thread`` or the event
         loop; either way we just enqueue without blocking. ``put_nowait`` is
         safe for an unbounded queue.
         """
         self.queue.put_nowait({"event": "log", "data": message})
+        # Mirror to the container log, gated by LOG_LEVEL via the level mapping.
+        logger.log(_level_for_message(message), "[%s] %s", self.kind, message)
 
 
 class JobManager:
