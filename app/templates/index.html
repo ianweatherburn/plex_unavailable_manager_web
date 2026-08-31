@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}Plex Unavailable Manager{% endblock %}
+{% block title %}{{ app_name | default('Plex Unavailable Manager') }}{% endblock %}
 {% block body %}
 <div id="app"
      data-default-type="{{ default_type }}"
@@ -23,7 +23,7 @@
         </svg>
       </span>
       <div class="brand-text">
-        <span class="brand-title">Plex Unavailable Manager{% if version %} {{ version }}{% endif %}</span>
+        <span class="brand-title">{{ app_name | default('Plex Unavailable Manager') }}{% if version %} {{ version }}{% endif %}</span>
         <span class="brand-host">{{ plex_url }}</span>
       </div>
     </div>

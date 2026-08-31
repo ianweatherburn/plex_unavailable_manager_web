@@ -27,6 +27,7 @@ from core.plex_handler import PlexHandler
 from core.arr_handler import ArrHandler
 from core.pushover import PushoverClient
 from models.types import ScanTarget
+from app.version import __version__
 
 logger = logging.getLogger("pum.jobs")
 
@@ -145,6 +146,8 @@ class JobManager:
                 self.config.scan_use_local_filecheck,
                 self.config.scan_filecheck_timeout,
                 self.config.scan_check_zero_byte,
+                __version__,
+                self.config.app_name,
             )
             self.connected = True
             self.connection_error = None

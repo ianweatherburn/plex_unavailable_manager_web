@@ -162,6 +162,8 @@ class Config:
         }
 
         # Web-specific
+        self._app_name = os.environ.get("APP_NAME", "Plex Unavailable Manager").strip() \
+            or "Plex Unavailable Manager"
         self._app_password = os.environ.get("APP_PASSWORD", "")
         self._session_secret = os.environ.get(
             "SESSION_SECRET", ""
@@ -273,6 +275,12 @@ class Config:
 
     # ── Web ───────────────────────────────────────────────────────────
     @property
+    def app_name(self) -> str:
+        """Display name for the app: shown in the UI title, the Plex device
+        identity (X-Plex-Product), and the startup banner."""
+        return self._app_name
+
+    @property
     def app_password(self) -> str:
         return self._app_password
 
@@ -331,7 +339,7 @@ class Config:
         """
         L: List[str] = []
         L.append("=" * 60)
-        L.append(f"  Plex Unavailable Manager — v{version}")
+        L.append(f"  {self._app_name} — v{version}")
         L.append("=" * 60)
 
         L.append("Plex:")
@@ -372,6 +380,7 @@ class Config:
             L.append(f"  {name:<9} url = {url}  |  api key = {key_state}")
 
         L.append("Web:")
+        L.append(f"  APP_NAME                      = {self._app_name}")
         L.append(f"  PORT                          = {self._port}")
         L.append(f"  APP_PASSWORD                  = {self._secret_state(self._app_password)}")
         # SESSION_SECRET: distinguish 'provided' from 'auto-generated at startup'.

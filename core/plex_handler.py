@@ -7,15 +7,33 @@ has no UI dependency: every long-running method accepts an optional
 
 import os
 import time
+import hashlib
 import asyncio
 import urllib.request
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Dict
 from xml.etree import ElementTree as ET
 from urllib.parse import quote
 
+import requests
 from plexapi.server import PlexServer
+
+
+# Product identity shown to Plex (appears in Plex's device/access list instead of
+# the bare container hostname). X-Plex-Product is the app name; a STABLE
+# X-Plex-Client-Identifier (derived from the product name) means Plex registers
+# this as one consistent device rather than logging a "new device" every run.
+PLEX_PRODUCT = "Plex Unavailable Manager"
+
+
+def _stable_client_id(product: str) -> str:
+    """Deterministic client identifier derived from the product name.
+
+    Stable across restarts and rebuilds (no random component), so Plex treats
+    every connection as the same device.
+    """
+    return hashlib.sha1(f"pum:{product}".encode("utf-8")).hexdigest()
 
 
 class PlexHandler:
@@ -23,18 +41,47 @@ class PlexHandler:
 
     def __init__(self, plex_url: str, plex_token: str, timeout: int = 120,
                  use_local_filecheck: bool = True, filecheck_timeout: int = 5,
-                 check_zero_byte: bool = False):
+                 check_zero_byte: bool = False, version: str = "",
+                 product: str = ""):
         self.plex_url = plex_url
         self.plex_token = plex_token
         self.timeout = timeout
         self.use_local_filecheck = use_local_filecheck
         self.filecheck_timeout = filecheck_timeout
         self.check_zero_byte = check_zero_byte
+        self.version = version or "0"
+        self.product = (product or "").strip() or PLEX_PRODUCT
+
+        # Identity headers so Plex shows this app by name, not the container
+        # hostname. Sent on BOTH the plexapi client (via a requests.Session) and
+        # the raw urllib calls below. The X-Plex-Client-Identifier stays derived
+        # from the DEFAULT product name so renaming the app via APP_NAME doesn't
+        # register a brand-new Plex device each time.
+        product_label = f"{self.product} {self.version}".strip()
+        self._identity_headers: Dict[str, str] = {
+            "X-Plex-Product": product_label,
+            "X-Plex-Version": str(self.version),
+            "X-Plex-Client-Identifier": _stable_client_id(PLEX_PRODUCT),
+            "X-Plex-Device": "Linux",
+            "X-Plex-Device-Name": self.product,
+            "X-Plex-Platform": "Docker",
+            "X-Plex-Provides": "controller",
+        }
+
+        # plexapi client with our identity headers baked into its session.
+        session = requests.Session()
+        session.headers.update(self._identity_headers)
         # Raise the plexapi HTTP timeout above the 30s default so a single slow
         # request (e.g. a metadata reload) doesn't abort mid-scan.
-        self.server = PlexServer(plex_url, plex_token, timeout=timeout)
+        self.server = PlexServer(plex_url, plex_token, session=session, timeout=timeout)
         # Dedicated executor for bounded per-file filesystem checks.
         self._filecheck_pool = ThreadPoolExecutor(max_workers=4)
+
+    def _plex_headers(self) -> Dict[str, str]:
+        """Identity headers (plus the auth token) for raw urllib requests."""
+        headers = dict(self._identity_headers)
+        headers["X-Plex-Token"] = self.plex_token
+        return headers
 
     def ping(self) -> bool:
         """Cheap liveness check: hit the Plex root and confirm it responds.
@@ -44,8 +91,7 @@ class PlexHandler:
         actually unreachable).
         """
         try:
-            url = f"{self.plex_url}/?X-Plex-Token={self.plex_token}"
-            req = urllib.request.Request(url)
+            req = urllib.request.Request(f"{self.plex_url}/", headers=self._plex_headers())
             with urllib.request.urlopen(req, timeout=5) as response:
                 return response.status in range(200, 400)
         except Exception:
@@ -68,8 +114,9 @@ class PlexHandler:
     def is_scanning(self) -> bool:
         """Check if Plex is currently performing any scanning operations."""
         try:
-            activities_url = f"{self.plex_url}/activities?X-Plex-Token={self.plex_token}"
-            req = urllib.request.Request(activities_url)
+            req = urllib.request.Request(
+                f"{self.plex_url}/activities", headers=self._plex_headers()
+            )
 
             with urllib.request.urlopen(req, timeout=5) as response:
                 if response.status != 200:
@@ -146,7 +193,7 @@ class PlexHandler:
             safe_path = quote(media_path, safe=':/?={}()"')
             refresh_url = (
                 f"{self.plex_url}/library/sections/{section_id}/refresh"
-                f"?path={safe_path}&X-Plex-Token={self.plex_token}"
+                f"?path={safe_path}"
             )
 
             if log_callback:
@@ -155,7 +202,7 @@ class PlexHandler:
             # Wait for idle before updating
             await self.wait_for_idle(timeout, log_callback)
 
-            req = urllib.request.Request(refresh_url)
+            req = urllib.request.Request(refresh_url, headers=self._plex_headers())
             with urllib.request.urlopen(req, timeout=30) as response:
                 if response.status in range(200, 300):
                     if log_callback:
@@ -355,10 +402,11 @@ class PlexHandler:
         """Delete a media item from the Plex database."""
         target_url = (
             f"{self.plex_url}/library/metadata/{parent_metadata_id}/media/{media_id}"
-            f"?X-Plex-Token={self.plex_token}"
         )
 
-        req = urllib.request.Request(target_url, method="DELETE")
+        req = urllib.request.Request(
+            target_url, method="DELETE", headers=self._plex_headers()
+        )
         try:
             with urllib.request.urlopen(req) as response:
                 if response.status in (200, 204):

@@ -79,7 +79,8 @@ def _require_auth_json(request: Request):
 async def login_form(request: Request):
     if _authed(request):
         return RedirectResponse("/", status_code=303)
-    return templates.TemplateResponse(request, "login.html", {"error": None, "version": __version__})
+    return templates.TemplateResponse(request, "login.html",
+        {"error": None, "version": __version__, "app_name": config.app_name})
 
 
 @app.post("/login", response_class=HTMLResponse)
@@ -89,13 +90,14 @@ async def login_submit(request: Request, password: str = Form("")):
             request,
             "login.html",
             {"error": "No APP_PASSWORD is configured on the server. Set it in .env and restart.",
-             "version": __version__},
+             "version": __version__, "app_name": config.app_name},
             status_code=500,
         )
     if not auth.check_password(password, config.app_password):
         return templates.TemplateResponse(
             request, "login.html",
-            {"error": "Incorrect password.", "version": __version__}, status_code=401
+            {"error": "Incorrect password.", "version": __version__,
+             "app_name": config.app_name}, status_code=401
         )
     token = auth.make_session_token(config.session_secret)
     resp = RedirectResponse("/", status_code=303)
@@ -133,6 +135,7 @@ async def index(request: Request):
         "search_mode": config.search_after_purge_mode,
         "plex_url": config.plex_url,
         "version": __version__,
+        "app_name": config.app_name,
     })
 
 
