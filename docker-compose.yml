@@ -1,18 +1,28 @@
 # Plex Unavailable Manager — web edition
 #
-# IMPORTANT: media volume paths.
+# IMPORTANT: media volume paths — read this carefully if you use symlinks.
+#
 # The purge step deletes files with os.remove() using the EXACT paths Plex
-# reports. The container must therefore see your media at the SAME absolute
-# paths Plex uses. Edit the `volumes` mapping below so that the container path
-# (right of the colon) matches what Plex reports, and the host path (left of
-# the colon) points at that same media on this server.
+# reports, and the scan resolves each file to decide if it is broken. The
+# container must therefore see your media at the SAME absolute paths Plex uses.
 #
-# Example: if Plex reports files under /data/media/Movies/...,
-#   - mount your host media dir to /data/media in the container
-#   - i.e.  /mnt/storage/media:/data/media
+# SYMLINKS: if your media files are symlinks that point to ANOTHER location
+# (e.g. an rclone/WebDAV mount), the container must see BOTH:
+#   1. the directory tree containing the symlinks (what Plex reports), AND
+#   2. the directory tree the symlinks point AT (the link targets).
+# If the container can see the symlinks but not their targets, every symlink
+# looks dangling from inside the container and the scan flags healthy files as
+# broken. The simplest way to guarantee both is to bind the common parent (here
+# /mnt) at the identical path, so links and targets resolve exactly as on the host.
 #
-# If the paths don't match, purge will report "path already gone" and will not
-# remove the broken files/symlinks.
+# rclone / FUSE mounts: a FUSE mount created on the host is NOT visible inside a
+# container through an ordinary bind. The bind below therefore uses
+# `bind-propagation: rslave` so mounts that appear under /mnt on the host (like
+# an rclone mount at /mnt/remote/nzbdav) propagate into the container. Without
+# this, the container sees an empty dir where the rclone mount should be.
+#
+# If any media/targets live OUTSIDE /mnt (this setup also has parts under
+# /media/videos), add a bind for each such root too — see /media below.
 
 services:
   plex-unavailable-manager:
@@ -31,12 +41,28 @@ services:
     ports:
       - "${PORT:-8080}:8080"
     volumes:
-      # ── EDIT THIS ──────────────────────────────────────────────────────
-      # host_media_path : container_path_matching_plex
-      - "${MEDIA_HOST_PATH:-/mnt/storage/media}:${MEDIA_CONTAINER_PATH:-/data/media}"
-      # Add more lines if your media spans multiple roots, e.g.:
-      # - "/mnt/storage/movies4k:/data/movies4k"
-      # ───────────────────────────────────────────────────────────────────
+      # ── Media: symlink tree AND symlink targets, at identical paths ──────
+      # Bind all of /mnt with rslave propagation so BOTH the symlinks (under
+      # /mnt/plex) and their targets (e.g. /mnt/remote/nzbdav, an rclone mount)
+      # are visible, and any FUSE mounts under /mnt propagate into the container.
+      # Writable (not read_only) because purge deletes the broken symlinks here
+      # with os.remove(); the symlink targets themselves are never written.
+      - type: bind
+        source: /mnt
+        target: /mnt
+        bind:
+          propagation: rslave
+      # Parts that live outside /mnt (this setup has some under /media/videos).
+      # Read-only here: keep it read-only unless the app also needs to purge
+      # symlinks located under /media. Remove this line if you have no media
+      # outside /mnt.
+      - type: bind
+        source: /media
+        target: /media
+        read_only: true
+        bind:
+          propagation: rslave
+      # ────────────────────────────────────────────────────────────────────
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status==200 else 1)"]
       interval: 30s
