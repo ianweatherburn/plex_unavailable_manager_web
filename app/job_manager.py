@@ -2,8 +2,9 @@
 
 The original TUI kept all state in the ``App`` instance and pushed progress to a
 Textual ``Log`` widget via ``log_callback``. Here, the same orchestration logic
-lives in ``JobManager``; progress is pushed to a per-job ``asyncio.Queue`` that
-the SSE endpoint drains and streams to the browser.
+lives in ``JobManager``; progress is recorded on each ``Job`` (with replayable
+history) and fanned out to any SSE subscribers. Jobs never depend on a browser
+being connected.
 
 Design notes
 ------------
@@ -20,6 +21,8 @@ import time
 import uuid
 import asyncio
 import logging
+import threading
+from collections import deque
 from typing import Dict, List, Optional, Any
 
 from core.config import Config
@@ -64,18 +67,99 @@ def _level_for_message(message: str) -> int:
 
 
 class Job:
-    """A single long-running operation with its own SSE event queue."""
+    """A single long-running operation, decoupled from any browser connection.
+
+    Every event (log line, result, done) is recorded with a monotonically
+    increasing sequence number and fanned out to zero or more live SSE
+    subscribers. A client whose connection drops (e.g. iOS Safari suspending a
+    backgrounded page) reconnects with the last sequence number it saw and gets
+    exactly the events it missed. A brand-new page can attach with after=0 and
+    replay the whole job. The job itself never depends on anyone listening.
+    """
+
+    # Log lines retained for replay. Result and done events are never dropped.
+    MAX_LOG_HISTORY = 20000
 
     def __init__(self, job_id: str, kind: str):
         self.id = job_id
-        self.kind = kind                      # "scan" | "purge" | "arr_search"
-        self.queue: asyncio.Queue = asyncio.Queue()
+        self.kind = kind                      # "scan" | "purge" | "arr_search" | "auto"
         self.done = False
         self.cancelled = False
         self.created_at = time.time()
+        self.finished_at: Optional[float] = None
+        self._loop = asyncio.get_running_loop()
+        # Guards seq/history/pending/subscribers: core code logs from
+        # asyncio.to_thread workers as well as from the loop.
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._logs: deque = deque(maxlen=self.MAX_LOG_HISTORY)
+        self._milestones: List[dict] = []
+        self._pending: List[dict] = []
+        self._flush_scheduled = False
+        # Live subscriber queue -> highest seq already delivered to it.
+        self._subscribers: Dict[asyncio.Queue, int] = {}
+
+    def _on_loop(self) -> bool:
+        try:
+            return asyncio.get_running_loop() is self._loop
+        except RuntimeError:
+            return False
+
+    def _record(self, event: str, data: Any) -> None:
+        """Thread-safe. The sequence number is assigned here, at call time, so
+        history order always matches call order even when the call comes from
+        a worker thread. Delivery to live subscribers happens on the loop (an
+        asyncio.Queue is not thread-safe), in sequence order."""
+        with self._lock:
+            self._seq += 1
+            msg = {"seq": self._seq, "event": event, "data": data}
+            (self._logs if event == "log" else self._milestones).append(msg)
+            self._pending.append(msg)
+            schedule = not self._flush_scheduled
+            self._flush_scheduled = True
+        if schedule:
+            if self._on_loop():
+                self._loop.call_soon(self._flush)
+            else:
+                self._loop.call_soon_threadsafe(self._flush)
+
+    def _flush(self) -> None:
+        """Deliver pending events to live subscribers. Runs on the loop."""
+        with self._lock:
+            batch, self._pending = self._pending, []
+            self._flush_scheduled = False
+            for q, last in list(self._subscribers.items()):
+                for m in batch:
+                    if m["seq"] > last:
+                        q.put_nowait(m)
+                        last = m["seq"]
+                self._subscribers[q] = last
+
+    def subscribe(self, after: int = 0) -> asyncio.Queue:
+        """Return a queue pre-loaded with every retained event whose seq > after,
+        then fed live with no gaps or duplicates. Call from the loop, and call
+        unsubscribe() when the stream ends."""
+        q: asyncio.Queue = asyncio.Queue()
+        with self._lock:
+            backlog = [m for m in self._logs if m["seq"] > after]
+            backlog += [m for m in self._milestones if m["seq"] > after]
+            backlog.sort(key=lambda m: m["seq"])
+            for m in backlog:
+                q.put_nowait(m)
+            self._subscribers[q] = backlog[-1]["seq"] if backlog else after
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue) -> None:
+        with self._lock:
+            self._subscribers.pop(q, None)
+
+    def mark_done(self) -> None:
+        self.done = True
+        self.finished_at = time.time()
+        self._record("done", {"kind": self.kind})
 
     async def emit(self, event: str, data: Any) -> None:
-        await self.queue.put({"event": event, "data": data})
+        self._record(event, data)
 
     def log(self, message: str) -> None:
         """Synchronous log hook passed to core as ``log_callback``.
@@ -86,10 +170,9 @@ class Job:
             the message's [TAG] so LOG_LEVEL controls how much appears there.
 
         Core methods call this from inside ``asyncio.to_thread`` or the event
-        loop; either way we just enqueue without blocking. ``put_nowait`` is
-        safe for an unbounded queue.
+        loop; ``_record`` handles both without blocking.
         """
-        self.queue.put_nowait({"event": "log", "data": message})
+        self._record("log", message)
         # Mirror to the container log, gated by LOG_LEVEL via the level mapping.
         logger.log(_level_for_message(message), "[%s] %s", self.kind, message)
 
@@ -303,8 +386,15 @@ class JobManager:
     def is_busy(self) -> bool:
         return self._active_job is not None and not self._active_job.done
 
+    # Finished jobs kept for replay (so a returning page can see the outcome).
+    MAX_KEPT_JOBS = 5
+
     def new_job(self, kind: str) -> Job:
         job = Job(uuid.uuid4().hex, kind)
+        # Prune old finished jobs so their event history doesn't accumulate.
+        finished = sorted((j for j in self._jobs.values() if j.done), key=lambda j: j.created_at)
+        for old in finished[:-self.MAX_KEPT_JOBS]:
+            self._jobs.pop(old.id, None)
         self._jobs[job.id] = job
         logger.info("Job started: %s (%s)", kind, job.id)
         return job
@@ -312,9 +402,18 @@ class JobManager:
     def get_job(self, job_id: str) -> Optional[Job]:
         return self._jobs.get(job_id)
 
+    def latest_job_info(self) -> Optional[dict]:
+        """Most recent job, so a (re)loaded page can attach to it or replay it."""
+        if not self._jobs:
+            return None
+        job = max(self._jobs.values(), key=lambda j: j.created_at)
+        info = {"id": job.id, "kind": job.kind, "done": job.done}
+        if job.finished_at is not None:
+            info["age_s"] = round(time.time() - job.finished_at)
+        return info
+
     def _finish_job(self, job: Job) -> None:
-        job.done = True
-        job.queue.put_nowait({"event": "done", "data": {"kind": job.kind}})
+        job.mark_done()
         if self._active_job is job:
             self._active_job = None
         logger.info("Job finished: %s (%s)", job.kind, job.id)
@@ -391,8 +490,15 @@ class JobManager:
             ))
         return targets, None
 
-    async def _run_scan(self, job: Job, media_type: str, targets: List[ScanTarget], season_obj) -> None:
-        """Execute a scan, emitting log + result events. Ported from ScanningMixin."""
+    async def _run_scan(self, job: Job, media_type: str, targets: List[ScanTarget], season_obj,
+                        finish: bool = True) -> bool:
+        """Execute a scan, emitting log + result events. Ported from ScanningMixin.
+
+        Returns True if the scan ran to completion (or was cancelled cleanly),
+        False on error. ``finish=False`` lets the automatic chain reuse this
+        inside its own job without ending it.
+        """
+        ok = False
         try:
             self.broken_items_cache.clear()
             self.last_broken_files = []
@@ -418,10 +524,13 @@ class JobManager:
             self.last_broken_files = broken_payload
             job.log(f"Scan complete. Found {len(broken_payload)} unavailable media entries.")
             await job.emit("scan_result", {"broken_files": broken_payload})
+            ok = True
         except Exception as e:
             job.log(f"[ERROR] Scan failed: {e}")
         finally:
-            self._finish_job(job)
+            if finish:
+                self._finish_job(job)
+        return ok
 
     async def _scan_one_movie(self, job: Job, target: ScanTarget, broken_payload: List[dict]) -> None:
         if self.config.update_library_before_scanning:
@@ -524,8 +633,13 @@ class JobManager:
         asyncio.ensure_future(self._run_purge(job, part_ids, effective_dry_run))
         return {"ok": True, "job_id": job.id, "count": len(part_ids), "dry_run": effective_dry_run}
 
-    async def _run_purge(self, job: Job, part_ids: List[str], dry_run: bool) -> None:
-        """Execute a purge. Ported from PurgingMixin."""
+    async def _run_purge(self, job: Job, part_ids: List[str], dry_run: bool,
+                         finish: bool = True) -> bool:
+        """Execute a purge. Ported from PurgingMixin.
+
+        Returns True on completion, False on error. See _run_scan for ``finish``.
+        """
+        ok = False
         try:
             job.log(f"Starting purge ({'DRY-RUN' if dry_run else 'LIVE'})...")
             media_items_to_refresh: Dict[Any, tuple] = {}
@@ -648,10 +762,13 @@ class JobManager:
                 if self.config.search_after_purge_mode == "all" and self.purged_items:
                     job.log("[ARR-SEARCH] Auto-triggering search (mode=all)...")
                     await self._search_arr(job)
+            ok = True
         except Exception as e:
             job.log(f"[ERROR] Purge failed: {e}")
         finally:
-            self._finish_job(job)
+            if finish:
+                self._finish_job(job)
+        return ok
 
     # ── ARR operations ────────────────────────────────────────────────
 
@@ -829,6 +946,74 @@ class JobManager:
     async def _run_arr_search(self, job: Job) -> None:
         try:
             await self._search_arr(job)
+        finally:
+            self._finish_job(job)
+
+    # ── Automatic chain: Scan -> Purge -> Search ARR ──────────────────
+    #
+    # Runs entirely server-side as ONE job, so it completes regardless of
+    # whether any browser is connected. Previously the browser orchestrated the
+    # three steps, so backgrounding the page (iOS Safari drops the EventSource)
+    # broke the chain after whichever step was running.
+
+    async def start_auto(self, media_type: str, selection: dict, dry_run: Optional[bool]) -> dict:
+        if self.is_busy():
+            return {"ok": False, "error": "Another operation is already running."}
+        targets, error = self._build_scan_targets(media_type, selection)
+        if error:
+            return {"ok": False, "error": error}
+        if not targets:
+            return {"ok": False, "error": "Nothing selected to scan."}
+
+        effective_dry_run = self.config.default_dry_run if dry_run is None else bool(dry_run)
+        job = self.new_job("auto")
+        self._active_job = job
+        season_obj = selection.get("_resolved_season")
+        asyncio.ensure_future(self._run_auto(job, media_type, targets, season_obj, effective_dry_run))
+        return {"ok": True, "job_id": job.id, "target_count": len(targets),
+                "dry_run": effective_dry_run}
+
+    async def _run_auto(self, job: Job, media_type: str, targets: List[ScanTarget],
+                        season_obj, dry_run: bool) -> None:
+        try:
+            job.log(f">> AUTOMATIC: starting ({'DRY-RUN' if dry_run else 'LIVE'}).")
+
+            # Step 1: scan
+            if not await self._run_scan(job, media_type, targets, season_obj, finish=False):
+                job.log("[ERROR] Automatic stopped: scan failed.")
+                return
+            if job.cancelled:
+                job.log("[CANCELLED] Automatic stopped after scan.")
+                return
+            if not self.broken_items_cache:
+                job.log(">> AUTOMATIC: no broken files found. Nothing to purge. Done.")
+                return
+
+            # Step 2: purge everything found by this scan
+            if not await self._run_purge(job, list(self.broken_items_cache.keys()), dry_run,
+                                         finish=False):
+                job.log("[ERROR] Automatic stopped: purge failed.")
+                return
+            if job.cancelled:
+                job.log("[CANCELLED] Automatic stopped after purge.")
+                return
+            if dry_run:
+                job.log(">> AUTOMATIC: dry-run complete. No files deleted, no ARR search performed.")
+                return
+
+            # Step 3: ARR monitor + search
+            if self.config.search_after_purge_mode == "off":
+                job.log(">> AUTOMATIC: ARR search is disabled (SEARCH_AFTER_PURGE_MODE=off). Done.")
+                return
+            if self.pending_arr_count() == 0:
+                # Either nothing matched in Radarr/Sonarr, or mode=all already
+                # searched inside the purge step.
+                job.log(">> AUTOMATIC: nothing pending for Radarr/Sonarr search. Done.")
+                return
+            await self._search_arr(job)
+            job.log(">> AUTOMATIC: sequence complete.")
+        except Exception as e:
+            job.log(f"[ERROR] Automatic failed: {e}")
         finally:
             self._finish_job(job)
 

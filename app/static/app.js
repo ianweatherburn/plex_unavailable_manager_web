@@ -25,7 +25,9 @@
     dryRun: DEFAULT_DRY,
     auto: false,
     pendingArr: 0,
-    currentEventSource: null,
+    stream: null,                 // live EventSource, if any
+    streamJobId: null,            // job the page is following (stays set across reconnects)
+    resumeStream: null,           // function to resume a dropped stream
   };
 
   // ── Elements ────────────────────────────────────────────
@@ -388,39 +390,142 @@
   }
 
   // ── SSE plumbing ────────────────────────────────────────
+  // Jobs run server-side regardless of whether this page is connected. The
+  // stream is just a view onto them: if it drops (iOS Safari kills it when the
+  // page is backgrounded), we resume from the last event id we saw once the
+  // page is visible again, so nothing is missed or duplicated.
+  //
   // Returns a Promise that resolves with a map of the result events seen
   // (e.g. {scan: {...}} or {purge: {...}}) once the job emits `done`.
-  function streamJob(jobId, onResult) {
+  const LAST_SEEN_KEY = "pum.lastSeenJob";
+  function getLastSeenJob() { try { return localStorage.getItem(LAST_SEEN_KEY); } catch (_) { return null; } }
+  function setLastSeenJob(id) { try { localStorage.setItem(LAST_SEEN_KEY, id); } catch (_) {} }
+
+  function streamJob(jobId, onResult, after = 0) {
     return new Promise((resolve) => {
-      if (state.currentEventSource) { state.currentEventSource.close(); }
-      const es = new EventSource(`/api/events/${jobId}`);
-      state.currentEventSource = es;
+      if (state.stream) { state.stream.close(); state.stream = null; }
+      state.streamJobId = jobId;
       const results = {};
+      let lastSeq = after;
       let settled = false;
+      let resuming = false;
+      let es = null;
+
       const finish = () => {
         if (settled) return;
         settled = true;
-        es.close();
-        state.currentEventSource = null;
+        if (es) es.close();
+        state.stream = null;
+        state.streamJobId = null;
+        state.resumeStream = null;
+        setLastSeenJob(jobId);
         resolve(results);
       };
 
-      es.addEventListener("log", (e) => logLine(e.data));
-      const handle = (kind, e) => {
+      const track = (e) => {
+        const n = parseInt(e.lastEventId, 10);
+        if (!Number.isNaN(n)) lastSeq = n;
+      };
+      const handle = (kind) => (e) => {
+        track(e);
         const data = JSON.parse(e.data);
         results[kind] = data;
         if (onResult) onResult(kind, data);
       };
-      es.addEventListener("scan_result", (e) => handle("scan", e));
-      es.addEventListener("purge_result", (e) => handle("purge", e));
-      es.addEventListener("arr_search_result", (e) => handle("arr", e));
-      es.addEventListener("done", finish);
-      es.onerror = () => {
-        // Stream closed (often right after 'done'); only note it if still running.
-        if (!settled && state.busy) { logLine("[WARN] Event stream interrupted."); }
-        finish();
+
+      const open = () => {
+        es = new EventSource(`/api/events/${encodeURIComponent(jobId)}?after=${lastSeq}`);
+        state.stream = es;
+        es.addEventListener("log", (e) => { track(e); logLine(e.data); });
+        es.addEventListener("scan_result", handle("scan"));
+        es.addEventListener("purge_result", handle("purge"));
+        es.addEventListener("arr_search_result", handle("arr"));
+        es.addEventListener("done", (e) => { track(e); finish(); });
+        es.onerror = () => {
+          if (settled) return;
+          // Take over reconnection ourselves so the resume point is explicit.
+          es.close();
+          state.stream = null;
+          state.resumeStream = resume;
+          if (document.visibilityState === "visible") setTimeout(resume, 2000);
+          // Otherwise the visibilitychange handler calls resume() on return.
+        };
       };
+
+      const resume = async () => {
+        if (settled || resuming || state.stream) return;
+        resuming = true;
+        try {
+          const r = await fetch("/api/status");
+          if (r.status === 401) {
+            logLine("[WARN] Session expired. Log in again to see the job's progress; it is still running.");
+            finish();
+            return;
+          }
+          if (!r.ok) throw new Error(`status ${r.status}`);
+          const d = await r.json();
+          if (!d.job || d.job.id !== jobId) {
+            logLine("[WARN] Lost track of the job (server restarted?).");
+            finish();
+            return;
+          }
+          state.resumeStream = null;
+          open();   // replays everything after lastSeq, including `done` if it finished
+        } catch (_) {
+          // Network not back yet; retry while visible.
+          if (document.visibilityState === "visible") setTimeout(resume, 3000);
+        } finally {
+          resuming = false;
+        }
+      };
+
+      open();
     });
+  }
+
+  // Single place that applies result events to the UI, used by every flow
+  // (including reattaching to a job started before this page loaded).
+  function handleResult(kind, result) {
+    if (kind === "scan") {
+      state.broken = result.broken_files || [];
+      state.brokenSelected.clear();
+      renderBroken();
+    } else if (kind === "purge" && !result.dry_run) {
+      const removed = new Set(result.removed || []);
+      state.broken = state.broken.filter((b) => !removed.has(b.part_id));
+      state.brokenSelected.clear();
+      renderBroken();
+      state.pendingArr = result.pending_arr_search || 0;
+      updateArrBtn();
+    } else if (kind === "arr") {
+      state.pendingArr = result.pending_arr_search || 0;
+      updateArrBtn();
+    }
+  }
+
+  // Follow a job this page didn't start (page reloaded, or iOS discarded the
+  // tab while it was in the background).
+  const REPLAY_FINISHED_WITHIN_S = 3600;
+  async function maybeAttach(job) {
+    if (!job || state.streamJobId || state.busy) return;
+    if (!job.done) {
+      setBusy(true); setJobState("running");
+      clearResults();
+      logLine(`>> Reattached to running ${job.kind === "auto" ? "automatic" : job.kind} job.`);
+      await streamJob(job.id, handleResult, 0);
+      setBusy(false); setJobState("done");
+      return;
+    }
+    // Finished while we were away: replay it once so the outcome is visible.
+    if (job.id === getLastSeenJob()) return;
+    if (typeof job.age_s === "number" && job.age_s > REPLAY_FINISHED_WITHIN_S) {
+      setLastSeenJob(job.id);
+      return;
+    }
+    clearResults();
+    logLine(`>> Replaying ${job.kind === "auto" ? "automatic" : job.kind} job that finished while you were away.`);
+    await streamJob(job.id, handleResult, 0);
+    setJobState("done");
   }
 
   // ── Scan ────────────────────────────────────────────────
@@ -431,9 +536,7 @@
     clearResults();
     const { data } = await api("/api/scan", payload);
     if (!data.ok) { setBusy(false); setJobState("idle"); logLine(`[ERROR] ${data.error}`); return null; }
-    const results = await streamJob(data.job_id, (kind, result) => {
-      if (kind === "scan") { state.broken = result.broken_files || []; renderBroken(); }
-    });
+    const results = await streamJob(data.job_id, handleResult);
     setBusy(false); setJobState("done");
     return results.scan || { broken_files: state.broken };
   }
@@ -465,16 +568,7 @@
     setBusy(true); setJobState("running");
     const { data } = await api("/api/purge", { part_ids: partIds, dry_run: dry });
     if (!data.ok) { setBusy(false); setJobState("idle"); logLine(`[ERROR] ${data.error}`); return null; }
-    const results = await streamJob(data.job_id, (kind, result) => {
-      if (kind === "purge" && !result.dry_run) {
-        const removed = new Set(result.removed || []);
-        state.broken = state.broken.filter((b) => !removed.has(b.part_id));
-        state.brokenSelected.clear();
-        renderBroken();
-        state.pendingArr = result.pending_arr_search || 0;
-        updateArrBtn();
-      }
-    });
+    const results = await streamJob(data.job_id, handleResult);
     setBusy(false); setJobState("done");
     return results.purge || null;
   }
@@ -501,9 +595,7 @@
     setBusy(true); setJobState("running");
     const { data } = await api("/api/arr-search");
     if (!data.ok) { setBusy(false); setJobState("idle"); logLine(`[ERROR] ${data.error}`); return null; }
-    const results = await streamJob(data.job_id, (kind, result) => {
-      if (kind === "arr") { state.pendingArr = result.pending_arr_search || 0; updateArrBtn(); }
-    });
+    const results = await streamJob(data.job_id, handleResult);
     setBusy(false); setJobState("done");
     return results.arr || null;
   }
@@ -536,36 +628,14 @@
       dry ? "Run dry-run" : "Run all 3 steps");
     if (!proceed) { logLine("[CANCELLED] Automatic run cancelled."); return; }
 
-    logLine(`>> AUTOMATIC: starting (${dry ? "DRY-RUN" : "LIVE"}).`);
-
-    // Step 1: scan
-    const scanRes = await runScan();
-    if (!scanRes) { logLine("[ERROR] Automatic stopped: scan failed."); return; }
-    const found = (scanRes.broken_files || state.broken || []).length;
-    if (found === 0) {
-      logLine(">> AUTOMATIC: no broken files found. Nothing to purge. Done.");
-      return;
-    }
-
-    // Step 2: purge everything found (null = all)
-    const purgeRes = await runPurge(null, dry);
-    if (!purgeRes) { logLine("[ERROR] Automatic stopped: purge failed."); return; }
-    if (dry || purgeRes.dry_run) {
-      logLine(">> AUTOMATIC: dry-run complete. No files deleted, no ARR search performed.");
-      return;
-    }
-
-    // Step 3: ARR monitor + search (only if there is something to search)
-    if (SEARCH_MODE === "off") {
-      logLine(">> AUTOMATIC: ARR search is disabled (SEARCH_AFTER_PURGE_MODE=off). Done.");
-      return;
-    }
-    if ((state.pendingArr || 0) === 0) {
-      logLine(">> AUTOMATIC: nothing matched in Radarr/Sonarr to search. Done.");
-      return;
-    }
-    await runArrSearch();
-    logLine(">> AUTOMATIC: sequence complete.");
+    // The whole chain runs server-side as one job, so it completes even if
+    // this page is backgrounded, reloaded or closed. We just watch it.
+    setBusy(true); setJobState("running");
+    clearResults();
+    const { data } = await api("/api/auto", { ...buildScanPayload(), dry_run: dry });
+    if (!data.ok) { setBusy(false); setJobState("idle"); logLine(`[ERROR] ${data.error}`); return; }
+    await streamJob(data.job_id, handleResult);
+    setBusy(false); setJobState("done");
   }
 
   // ── Cancel ──────────────────────────────────────────────
@@ -689,8 +759,19 @@
       if (typeof d.pending_arr_search === "number" && !state.busy) {
         state.pendingArr = d.pending_arr_search; updateArrBtn();
       }
+      maybeAttach(d.job);
     } catch (_) {}
   }
+
+  // Returning to the page (app switch on iOS, tab switch, bfcache restore):
+  // resume a dropped stream, or pick up a job started/finished while away.
+  function onPageReturn() {
+    if (document.visibilityState !== "visible") return;
+    if (state.resumeStream) state.resumeStream();
+    refreshStatus();
+  }
+  document.addEventListener("visibilitychange", onPageReturn);
+  window.addEventListener("pageshow", onPageReturn);
 
   // Tapping the pill while disconnected forces a fresh Plex connection attempt.
   async function doReconnect() {

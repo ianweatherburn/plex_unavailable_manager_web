@@ -10,12 +10,15 @@ POST /api/seasons           -> seasons for a show
 POST /api/scan              -> start a scan job   -> {job_id}
 POST /api/purge             -> start a purge job  -> {job_id}
 POST /api/arr-search        -> start an ARR search job -> {job_id}
+POST /api/auto              -> start a server-side Scan->Purge->Search job -> {job_id}
 POST /api/cancel            -> request cancel of the active job
-GET  /api/status            -> connection + busy + pending-arr snapshot
-GET  /api/events/{job_id}   -> SSE stream of log/result/done events
+GET  /api/status            -> connection + busy + pending-arr + latest job snapshot
+GET  /api/events/{job_id}   -> SSE stream of log/result/done events (?after=<seq>)
 
-Progress streaming is Server-Sent Events. Each job owns an asyncio.Queue that
-core logic feeds via ``log_callback``; the SSE endpoint drains it.
+Progress streaming is Server-Sent Events. Each job records its events with a
+sequence number; the SSE endpoint replays anything after ``after`` (or the
+``Last-Event-ID`` header) and then streams live, so clients can drop and
+resume freely without affecting the job.
 """
 
 import json
@@ -157,6 +160,7 @@ async def status(request: Request):
         "connection_error": manager.connection_error,
         "busy": manager.is_busy(),
         "pending_arr_search": manager.pending_arr_count(),
+        "job": manager.latest_job_info(),
     }
 
 
@@ -238,6 +242,23 @@ async def arr_search(request: Request):
     return JSONResponse(result, status_code=200 if result.get("ok") else 409)
 
 
+@app.post("/api/auto")
+async def auto(request: Request, payload: dict = Body(...)):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    media_type = payload.get("media_type")
+    if media_type not in ("movie", "show"):
+        return JSONResponse({"ok": False, "error": "media_type must be 'movie' or 'show'."}, status_code=400)
+    selection = {
+        "mode": payload.get("mode", "items"),
+        "item_ids": payload.get("item_ids", []),
+        "season_id": payload.get("season_id", "all"),
+    }
+    result = await manager.start_auto(media_type, selection, payload.get("dry_run"))
+    return JSONResponse(result, status_code=200 if result.get("ok") else 409)
+
+
 @app.post("/api/cancel")
 async def cancel(request: Request):
     guard = _require_auth_json(request)
@@ -261,29 +282,42 @@ async def events(request: Request, job_id: str):
     if not job:
         return JSONResponse({"ok": False, "error": "Unknown job id."}, status_code=404)
 
+    # Resume point: explicit ?after=<seq> from our client, else the standard
+    # Last-Event-ID header the browser sends on its own auto-reconnect.
+    raw_after = request.query_params.get("after") or request.headers.get("last-event-id") or "0"
+    try:
+        after = max(0, int(raw_after))
+    except ValueError:
+        after = 0
+
     async def event_stream():
-        # Replay nothing; stream live. Heartbeats keep proxies from closing idle.
-        while True:
-            if await request.is_disconnected():
-                break
-            try:
-                msg = await asyncio.wait_for(job.queue.get(), timeout=15)
-            except asyncio.TimeoutError:
-                # SSE comment as heartbeat
-                yield ": keep-alive\n\n"
-                continue
+        # Replay anything after `after`, then stream live. Heartbeats keep
+        # proxies from closing an idle connection.
+        q = job.subscribe(after)
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=15)
+                except asyncio.TimeoutError:
+                    yield ": keep-alive\n\n"
+                    continue
 
-            event = msg.get("event", "message")
-            data = msg.get("data", "")
-            payload = data if isinstance(data, str) else json.dumps(data)
-            # SSE frames: split multi-line data safely.
-            yield f"event: {event}\n"
-            for line in str(payload).splitlines() or [""]:
-                yield f"data: {line}\n"
-            yield "\n"
+                event = msg.get("event", "message")
+                data = msg.get("data", "")
+                payload = data if isinstance(data, str) else json.dumps(data)
+                # SSE frames: id lets the client resume; split multi-line data safely.
+                yield f"id: {msg['seq']}\n"
+                yield f"event: {event}\n"
+                for line in str(payload).splitlines() or [""]:
+                    yield f"data: {line}\n"
+                yield "\n"
 
-            if event == "done":
-                break
+                if event == "done":
+                    break
+        finally:
+            job.unsubscribe(q)
 
     headers = {
         "Cache-Control": "no-cache",
