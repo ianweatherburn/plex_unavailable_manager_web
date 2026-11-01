@@ -262,8 +262,8 @@ git remote add origin git@github.com:ianweatherburn/plex_unavailable_manager_web
 ### On the Linux server: clone and run
 
 ```bash
-# pick a location, e.g. /opt
-cd /opt
+# WEATHERTOP keeps it under ~/developer
+mkdir -p ~/developer && cd ~/developer
 git clone https://github.com/ianweatherburn/plex_unavailable_manager_web.git
 cd plex_unavailable_manager_web
 
@@ -291,7 +291,7 @@ git push
 On the server to deploy them:
 
 ```bash
-cd /opt/plex_unavailable_manager_web
+cd ~/developer/plex_unavailable_manager_web
 git pull
 docker compose up -d --build
 ```
