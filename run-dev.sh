@@ -27,12 +27,18 @@ echo ">> Installing dependencies…"
 pip install --quiet --upgrade pip
 pip install --quiet -r requirements.txt
 
-# Export .env into the environment (handles spaces and quotes via set -a)
-set -a
-# shellcheck disable=SC1091
-source .env
-set +a
+# Read .env the way Docker Compose does (KEY=value, spaces allowed, no shell evaluation).
+# It must NOT be `source`d: an unquoted value with spaces, e.g. APP_NAME=Plex Unavailable Manager,
+# would be executed as a command. uvicorn loads it with python-dotenv via --env-file.
+env_get() { python3 -c 'import sys; from dotenv import dotenv_values; print(dotenv_values(".env").get(sys.argv[1]) or "")' "$1"; }
 
+PORT="$(env_get PORT)"
 PORT="${PORT:-8080}"
+
+# Dev-only overrides (shell exports win over .env): keep the audit log in ./config, because the
+# Docker path /config does not exist on the Mac.
+mkdir -p config
+export AUDIT_DB="${DEV_AUDIT_DB:-$PWD/config/audit.db}"
+
 echo ">> Starting on http://localhost:${PORT}  (Ctrl+C to stop)"
-exec uvicorn app.main:app --host 0.0.0.0 --port "${PORT}" --reload
+exec uvicorn app.main:app --host 0.0.0.0 --port "${PORT}" --reload --env-file .env
