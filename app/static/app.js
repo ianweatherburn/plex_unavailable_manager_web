@@ -28,6 +28,7 @@
     itemKey: null,
     season: null,
     showFine: false,
+    collapsed: new Set(),                 // season sections folded in "All seasons" ("att:1", "fine:2")
     open: new Set(),                       // expanded episode cards (rating keys)
     selected: new Set(),                   // "rk:mid"
     practice: true,
@@ -294,6 +295,7 @@
     state.item = null;
     state.selected.clear();
     state.open.clear();
+    state.collapsed = new Set();
     state.season = null;
     state.showFine = false;
     const meta = libraryMeta(key);
@@ -423,21 +425,51 @@
     $("#btn-select-all").hidden = removable.length === 0;
 
     // All seasons: one list with a heading per season (only seasons that have something to show)
-    const section = (list) => allMode
+    // Each season heading collapses/expands its episodes (like an episode card); the heading keeps
+    // a summary of what's inside, including how many files are selected.
+    const multi = allMode && groups.filter((g) => list0(g).length).length > 1;
+    function list0(g) { return g.episodes.filter((e) => e.state !== "ok" || state.showFine); }
+    const section = (list, part) => allMode
       ? groups.map((g) => {
         const mine = list.filter((e) => g.episodes.includes(e));
-        return mine.length ? `<h3 class="season-head">${esc(g.title)}</h3>` + mine.map(epCard).join("") : "";
+        if (!mine.length) return "";
+        const ck = `${part}:${g.season}`;
+        const shut = multi && state.collapsed.has(ck);
+        const nsel = mine.reduce((a, e) => a + e.versions.filter((v) => state.selected.has(vkey(v))).length, 0);
+        const what = part === "fine" ? `${plural(mine.length, "episode")} play fine` : `${plural(mine.length, "episode")} need${mine.length === 1 ? "s" : ""} attention`;
+        const head = multi
+          ? `<button type="button" class="season-head season-head--btn${shut ? " is-shut" : ""}" data-collapse="${esc(ck)}" aria-expanded="${!shut}">
+              <span>${esc(g.title)}</span><span class="season-head__meta">${esc(what)}${nsel ? ` · ${nsel} selected` : ""}</span>
+              <svg class="ico season-head__chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>`
+          : `<h3 class="season-head">${esc(g.title)}</h3>`;
+        return head + (shut ? "" : mine.map(epCard).join(""));
       }).join("")
       : list.map(epCard).join("");
-    let html = section(attention);
+    const collapsible = [...groups.filter((g) => g.episodes.some((e) => e.state !== "ok")).map((g) => `att:${g.season}`),
+      ...(state.showFine ? groups.filter((g) => g.episodes.some((e) => e.state === "ok")).map((g) => `fine:${g.season}`) : [])];
+    const allShut = collapsible.length && collapsible.every((k) => state.collapsed.has(k));
+    let html = multi
+      ? `<div class="season-tools"><button type="button" class="link-btn" id="btn-collapse-all">${allShut ? "Expand all seasons" : "Collapse all seasons"}</button></div>` : "";
+    html += section(attention, "att");
     if (!attention.length) {
       html += `<div class="empty">${isShow ? `Every episode in ${esc(allMode ? "this show" : (season?.title || "this season"))} plays fine.` : "This movie plays fine."}</div>`;
     }
     if (fine.length && isShow) {
       html += `<button type="button" class="fine-toggle" id="fine-toggle">${state.showFine ? "Hide" : "Show"} ${plural(fine.length, "episode")} that ${fine.length === 1 ? "plays" : "play"} fine</button>`;
-      if (state.showFine) html += section(fine);
+      if (state.showFine) html += section(fine, "fine");
     }
     $("#episodes").innerHTML = html;
+    $$("[data-collapse]", $("#episodes")).forEach((b) => b.addEventListener("click", () => {
+      const k = b.dataset.collapse;
+      state.collapsed.has(k) ? state.collapsed.delete(k) : state.collapsed.add(k);
+      renderItem();
+    }));
+    const ca = $("#btn-collapse-all");
+    if (ca) ca.addEventListener("click", () => {
+      if (allShut) collapsible.forEach((k) => state.collapsed.delete(k));
+      else collapsible.forEach((k) => state.collapsed.add(k));
+      renderItem();
+    });
     const ft = $("#fine-toggle");
     if (ft) ft.addEventListener("click", () => { state.showFine = !state.showFine; renderItem(); });
     updateSelectBar();
