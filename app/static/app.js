@@ -132,9 +132,11 @@
 
   // ── Library ────────────────────────────────────────────────────────
   $$("[data-type]").forEach((b) => b.addEventListener("click", () => {
+    if (b.dataset.type === state.type) return;
     state.type = b.dataset.type;
     state.section = "all";
     renderTypeChips();
+    window.scrollTo(0, 0);
     if (state.lib[state.type]) renderGrid(); else loadLibrary();
   }));
   function renderTypeChips() {
@@ -145,7 +147,13 @@
   async function loadLibrary(force = false) {
     const type = state.type;
     if (state.lib[type] && !force) return renderGrid();
-    $("#poster-grid").innerHTML = `<div class="empty">Loading ${type === "show" ? "shows" : "movies"}…</div>`;
+    // Forget the other library's list first, so the scroll-to-load-more trigger can't put its posters back.
+    state.filtered = [];
+    state.rendered = 0;
+    $("#section-chips").hidden = true;
+    $("#poster-grid").innerHTML = `<div class="grid-loading" role="status">
+      <svg class="ico spin" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/></svg>
+      <span>Loading ${type === "show" ? "shows" : "movies"}…</span></div>`;
     try {
       state.lib[type] = await api("/api/libraries", { media_type: type });
       if (type === state.type) renderGrid();

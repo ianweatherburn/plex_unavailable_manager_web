@@ -435,3 +435,8 @@ a:hover { color: var(--accent-hi); }
 .store .bad { color: var(--bad-text); }
 .hrow__store { font-size: 11px; color: var(--muted); margin-left: 6px; }
 .summary__warn { color: var(--bad-text); font-size: 13px; }
+
+/* Library loading */
+.grid-loading { grid-column: 1 / -1; display: flex; flex-direction: column; align-items: center; gap: 12px;
+  padding: 64px 16px; color: var(--muted); font-size: 14px; }
+.grid-loading .ico { width: 32px; height: 32px; color: var(--accent); }
