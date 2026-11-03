@@ -10,6 +10,7 @@ POST /api/check             -> on-request health check of one movie or show
 POST /api/remove            -> start a remove job (confirmed selections) -> {job_id}
 GET  /api/activity          -> recent audit-log entries
 GET  /api/image             -> poster/still proxied from Plex (token stays server-side)
+POST /api/health/fix        -> bulk fix of Health titles that keep a good copy (job)
 POST /api/cancel            -> stop the active job after the current file
 GET  /api/status            -> connection + busy + pending-arr + latest job snapshot
 GET  /api/events/{job_id}   -> SSE stream of log/result/done events (?after=<seq>)
@@ -253,6 +254,15 @@ async def health(request: Request):
     else:
         err = None
     return {"ok": True, "libraries": libs, "error": err, "latest": manager.latest_scan()}
+
+
+@app.post("/api/health/fix")
+async def health_fix(request: Request, payload: dict = Body(...)):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    result = await manager.start_bulk(payload)
+    return JSONResponse(result, status_code=200 if result.get("ok") else 409)
 
 
 @app.post("/api/health/scan")

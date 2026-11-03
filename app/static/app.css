@@ -390,3 +390,13 @@ a:hover { color: var(--accent-hi); }
 .hrow__miss { font-size: 13px; color: var(--bad-mid); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hrow__sub { font-size: 12px; color: var(--muted); }
 .hrow .ep__chev { transform: rotate(-90deg); }
+
+/* Health bulk fix */
+#btn-bulk { margin: 12px 0 4px; }
+#health-bulk { margin-bottom: 16px; display: flex; flex-direction: column; gap: 10px; }
+#health-bulk[hidden] { display: none; }
+#bulk-stats { margin: 0; }
+.bk-list { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 40vh; overflow: auto; }
+.bk-list li { display: flex; justify-content: space-between; gap: 12px; font-size: 0.95rem; }
+.bk-list li span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bk-list li .muted { flex-shrink: 0; }

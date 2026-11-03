@@ -856,6 +856,7 @@
     renderHealthResults();
     const job = lastStatus?.job;
     if (job && job.kind === "scan" && !job.done && health.following !== job.id) followScan(job.id);
+    if (job && job.kind === "bulk" && !job.done && health.following !== job.id) followBulk(job.id);
   }
 
   function renderHealthSetup() {
@@ -996,6 +997,10 @@
     }).join("");
 
     const rows = L.rows.filter((r) => health.filter === "all" || r.library === health.filter);
+    const eligible = bulkEligible();
+    const bb = $("#btn-bulk");
+    bb.hidden = !eligible.length || !!health.following;
+    bb.textContent = `Fix ${plural(eligible.length, "title")} with a good copy${health.filter === "all" ? "" : ` in ${health.filter}`}`;
     $("#health-list").innerHTML = rows.map((r) => {
       const miss = r.type === "movie"
         ? (r.missing_files === 1 ? "Missing file" : `${r.missing_files} missing files`)
@@ -1015,6 +1020,134 @@
         <svg class="ico ep__chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>`;
     }).join("");
   }
+  // ── Health: bulk fix of titles that keep a good copy ───────────────
+  function bulkEligible() {
+    const L = health.latest;
+    return (L?.rows || []).filter((r) => r.with_good_copy && (health.filter === "all" || r.library === health.filter));
+  }
+  $("#btn-bulk").addEventListener("click", () => {
+    const rows = bulkEligible();
+    if (!rows.length) return;
+    const onlyCopy = rows.reduce((a, r) => a + (r.only_copy || 0), 0);
+    $("#bk-title").textContent = `Fix ${plural(rows.length, "title")}?`;
+    const mode = $("#bk-mode");
+    mode.textContent = state.practice ? "PRACTICE" : "LIVE";
+    mode.className = "tag " + (state.practice ? "tag--practice" : "tag--live");
+    $("#bk-lede").textContent = "One title at a time, each is checked again and fixed as if you'd tapped Fix automatically, "
+      + "but only files whose episode or movie still has a good copy are removed, so nothing leaves Plex."
+      + (onlyCopy ? ` ${plural(onlyCopy, "episode")} that would lose ${onlyCopy === 1 ? "its" : "their"} only copy ${onlyCopy === 1 ? "is" : "are"} left for you.` : "")
+      + " It runs in the background; you can leave this screen.";
+    const show = rows.slice(0, 8);
+    $("#bk-list").innerHTML = show.map((r) => `<li><span>${esc(r.title)}</span><span class="muted">${esc(r.library)} · ${r.type === "movie" ? "movie" : plural(r.with_good_copy, "episode")}</span></li>`).join("")
+      + (rows.length > show.length ? `<li class="muted">and ${rows.length - show.length} more</li>` : "");
+    $("#bk-redownload-row").hidden = searchMode === "off";
+    $("#bk-redownload").checked = searchMode !== "off" && state.settings.redownload_default;
+    const go = $("#bk-go");
+    go.disabled = false;
+    go.textContent = state.practice ? `Practice run (${rows.length})` : `Fix ${plural(rows.length, "title")}`;
+    go.className = "btn " + (state.practice ? "btn--primary" : "btn--danger");
+    $("#bulk-dialog").showModal();
+  });
+  $("#bk-cancel").addEventListener("click", () => $("#bulk-dialog").close());
+  $("#bulk-dialog").addEventListener("click", (e) => { if (e.target.id === "bulk-dialog") $("#bulk-dialog").close(); });
+  $("#bk-go").addEventListener("click", async () => {
+    const rows = bulkEligible();
+    $("#bk-go").disabled = true;
+    try {
+      const r = await api("/api/health/fix", {
+        titles: rows.map((x) => ({ library: x.library, rating_key: x.rating_key })),
+        confirmed: true, dry_run: state.practice,
+        redownload: !$("#bk-redownload-row").hidden && $("#bk-redownload").checked,
+      });
+      $("#bulk-dialog").close();
+      followBulk(r.job_id, r.titles, r.dry_run);
+      requestAnimationFrame(() => $("#health-bulk").scrollIntoView({ block: "start", behavior: "smooth" }));
+    } catch (e) { toast(e.message, true); $("#bk-go").disabled = false; }
+  });
+  $("#btn-bulk-stop").addEventListener("click", async () => {
+    $("#btn-bulk-stop").disabled = true;
+    try { await api("/api/cancel", {}); toast("Stopping after the current title."); } catch (e) { toast(e.message, true); }
+  });
+  $("#btn-bulk-close").addEventListener("click", () => { $("#health-bulk").hidden = true; renderHealthResults(); });
+
+  function followBulk(jobId, total, dryRun) {
+    health.following = jobId;
+    $("#health-bulk").hidden = false;
+    $("#btn-bulk").hidden = true;
+    $("#btn-scan").disabled = true;
+    $("#btn-bulk-stop").hidden = false;
+    $("#btn-bulk-stop").disabled = false;
+    $("#btn-bulk-close").hidden = true;
+    $("#bulk-head").textContent = dryRun ? "Practice run…" : "Fixing titles…";
+    const draw = (ev) => {
+      const pct = ev.total ? Math.round((ev.done / ev.total) * 100) : 0;
+      $("#bulk-fill").style.width = pct + "%";
+      $("#bulk-count").textContent = `${ev.done} of ${ev.total}`;
+      $("#bulk-togo").textContent = ev.total - ev.done ? `${ev.total - ev.done} to go` : "";
+      $("#bulk-current").textContent = ev.phase === "arr" ? "Asking Radarr/Sonarr…"
+        : ev.phase === "working" ? `${ev.title} · ${ev.library}` : (ev.done >= ev.total ? "All titles done" : "");
+      const bits = [`${plural(ev.removed, "file")} ${dryRun ? "would be removed" : "removed"}`];
+      if (ev.skipped) bits.push(`${ev.skipped} left alone after re-checking`);
+      if (ev.left_only_copy) bits.push(`${plural(ev.left_only_copy, "only copy", "only copies")} left for you`);
+      if (ev.errors) bits.push(`${plural(ev.errors, "error")}`);
+      $("#bulk-stats").textContent = bits.join(" · ");
+    };
+    draw({ done: 0, total: total || 0, removed: 0, phase: "" });
+    let lastSeq = 0, es = null, settled = false;
+    const refreshList = async () => {
+      try { const d = await api("/api/health"); health.latest = d.latest; renderHealthResults(); } catch (_) {}
+    };
+    const finish = async () => {
+      if (settled) return;
+      settled = true;
+      if (es) es.close();
+      health.following = null;
+      $("#btn-bulk-stop").hidden = true;
+      $("#btn-bulk-close").hidden = false;
+      $("#btn-scan").disabled = false;
+      await refreshList();
+    };
+    const open = () => {
+      es = new EventSource(`/api/events/${encodeURIComponent(jobId)}?after=${lastSeq}`);
+      const track = (e) => { const n = parseInt(e.lastEventId, 10); if (!Number.isNaN(n)) lastSeq = n; };
+      es.addEventListener("bulk_progress", (e) => {
+        track(e);
+        const ev = JSON.parse(e.data);
+        if (dryRun !== ev.dry_run) { dryRun = ev.dry_run; $("#bulk-head").textContent = dryRun ? "Practice run…" : "Fixing titles…"; }
+        draw(ev);
+        if (ev.phase === "done" && !dryRun) refreshList();     // watch fixed titles drop off
+      });
+      es.addEventListener("bulk_summary", (e) => {
+        track(e);
+        const s = JSON.parse(e.data);
+        dryRun = s.dry_run;
+        draw({ ...s, phase: "" });
+        $("#bulk-head").textContent = s.stopped ? "Stopped" : (s.dry_run ? "Practice run finished" : "Finished");
+        const extra = [];
+        if (!s.dry_run && s.fixed_titles) extra.push(`${plural(s.fixed_titles, "title")} fixed and off the list.`);
+        if (s.stopped) extra.push(s.stopped);
+        if (s.arr) extra.push(s.arr);
+        if (extra.length) $("#bulk-stats").textContent += " · " + extra.join(" ");
+      });
+      es.addEventListener("log", track);
+      es.addEventListener("done", (e) => { track(e); finish(); });
+      es.onerror = () => {
+        if (settled) return;
+        es.close();
+        const retry = async () => {
+          if (settled) return;
+          try {
+            const st = await api("/api/status");
+            if (!st.job || st.job.id !== jobId) { finish(); return; }
+            open();
+          } catch (_) { setTimeout(retry, 3000); }
+        };
+        setTimeout(retry, 2000);
+      };
+    };
+    open();
+  }
+
   $("#health-filter").addEventListener("click", (e) => {
     const b = e.target.closest("[data-hfilter]");
     if (b) { health.filter = b.dataset.hfilter; renderHealthResults(); }

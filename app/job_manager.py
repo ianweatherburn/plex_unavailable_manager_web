@@ -32,6 +32,7 @@ from core.plex_handler import PlexHandler, PLEX_PRODUCT, _stable_client_id
 from core.arr_handler import ArrHandler
 from core.pushover import PushoverClient
 from core.safety.audit import AuditEntry, AuditLog
+from core.safety.classification import VersionClass
 from core.safety.executor import BatchRequest, Executor, Selection
 from core.safety.fs_guard import FsGuard, PathMapper
 from core.safety.inspector import check_item, merge_checks
@@ -717,6 +718,131 @@ class JobManager:
             job.log(f"[ERROR] Remove failed: {e}")
             await job.emit("summary", {"dry_run": dry_run, "aborted": True, "reason": str(e),
                                        "removed": 0, "skipped": 0, "errors": 1, "outcomes": []})
+        finally:
+            self._finish_job(job)
+
+    # ── Bulk fix from the Health list (job) ───────────────────────────
+
+    @staticmethod
+    def _good_copy_selections(check: dict) -> tuple:
+        """From a fresh check: the missing versions whose own movie/episode keeps a version that
+        plays. Versions that are an item's only copy are never chosen (they'd remove it from Plex)."""
+        picked, left = [], 0
+        for season in check.get("seasons", []):
+            for ep in season["episodes"]:
+                for v in ep["versions"]:
+                    if not v["deletable"]:
+                        continue
+                    keeps = any(o["class"] == VersionClass.AVAILABLE.value and o["rating_key"] == v["rating_key"]
+                                for o in ep["versions"])
+                    if keeps:
+                        picked.append(Selection(int(v["rating_key"]), int(v["media_id"])))
+                    else:
+                        left += 1
+        return picked, left
+
+    async def start_bulk(self, payload: dict) -> dict:
+        if self.is_busy():
+            return {"ok": False, "error": "Another operation is already running."}
+        if self.safety_error or self.audit is None:
+            return {"ok": False, "error": self.safety_error or "Audit log unavailable."}
+        if not payload.get("confirmed"):
+            return {"ok": False, "error": "Not confirmed."}
+        latest = self.latest_scan() or {}
+        wanted = {(str(t.get("library")), int(t.get("rating_key"))) for t in payload.get("titles", [])
+                  if t.get("rating_key") is not None}
+        rows = [r for r in latest.get("rows", []) if r.get("with_good_copy")
+                and (r["library"], int(r["rating_key"])) in wanted]
+        if not rows:
+            return {"ok": False, "error": "No titles with a good copy to fix."}
+        dry_run = self.config.default_dry_run if payload.get("dry_run") is None else bool(payload["dry_run"])
+        redownload = bool(payload.get("redownload")) and self.config.search_after_purge_mode != "off"
+        job = self.new_job("bulk")
+        self._active_job = job
+        asyncio.ensure_future(self._run_bulk(job, rows, dry_run, redownload))
+        return {"ok": True, "job_id": job.id, "titles": len(rows), "dry_run": dry_run}
+
+    async def _run_bulk(self, job: "Job", rows: List[dict], dry_run: bool, redownload: bool) -> None:
+        total = len(rows)
+        tally = {"done": 0, "total": total, "removed": 0, "skipped": 0, "errors": 0,
+                 "left_only_copy": 0, "fixed_titles": 0, "nothing_to_do": 0, "dry_run": dry_run}
+        all_removed, last_batch, stop_reason = [], None, None
+        mode = "PRACTICE (dry run)" if dry_run else "LIVE"
+        job.log(f"[BULK] {mode}: fixing {total} title(s) where a good copy remains.")
+        try:
+            for i, row in enumerate(rows):
+                if job.cancelled:
+                    stop_reason = "Stopped by you."
+                    break
+                where = f"{row['title']} ({row['library']})"
+                job._record("bulk_progress", {**tally, "index": i, "title": row["title"],
+                                              "library": row["library"], "phase": "working"})
+
+                def _one(rk=int(row["rating_key"])):
+                    index = self.target_index()
+                    if isinstance(index, InfiniDyskDbIndex):
+                        index.load()
+                    guard = self.fs_guard(index)
+                    check = check_item(self.guarded_plex(), guard, rk)
+                    picked, left = self._good_copy_selections(check)
+                    if not picked:
+                        return None, left
+                    ex = Executor(self.guarded_plex(), self.fs_guard(index), self.audit, dry_run=dry_run,
+                                  storage_ok=lambda: self.storage_ok(index),
+                                  on_event=lambda ev: None, cancelled=lambda: job.cancelled)
+                    return ex.run(BatchRequest(selections=picked, confirmed=True,
+                                               acknowledge_last_versions=False, actor="web-bulk")), left
+
+                try:
+                    result, left = await asyncio.to_thread(_one)
+                except LookupError:
+                    job.log(f"[BULK] {where}: no longer in Plex; skipped.")
+                    result, left = None, 0
+                except Exception as e:
+                    job.log(f"[ERROR] {where}: {e}")
+                    tally["errors"] += 1
+                    stop_reason = f"{where}: {e}"
+                    break
+                tally["left_only_copy"] += left
+                if result is None:
+                    tally["nothing_to_do"] += 1
+                    job.log(f"[BULK] {where}: nothing with a good copy to remove now.")
+                else:
+                    last_batch = result.batch_id
+                    removed = [o for o in result.outcomes if o.status in ("deleted", "dry_run")]
+                    tally["removed"] += len(removed)
+                    tally["skipped"] += sum(o.status == "skipped" for o in result.outcomes)
+                    tally["errors"] += sum(o.status == "error" for o in result.outcomes)
+                    for o in result.outcomes:
+                        job.log(f"[BULK] {where}: {o.status.upper()} {o.selection.rating_key}/{o.selection.media_id}: {o.message}")
+                    deleted = [o for o in result.outcomes if o.status == "deleted"]
+                    all_removed.extend(deleted)
+                    if deleted and not dry_run:
+                        updates = await self._refresh_scan(job, deleted)
+                        tally["fixed_titles"] += sum(1 for u in updates if not u["remaining"])
+                    if result.aborted or any(o.status == "error" for o in result.outcomes):
+                        stop_reason = result.abort_reason or f"{where}: a removal failed, stopped to be safe."
+                        if job.cancelled:
+                            stop_reason = "Stopped by you."
+                        break
+                tally["done"] = i + 1
+                job._record("bulk_progress", {**tally, "index": i + 1, "title": row["title"],
+                                              "library": row["library"], "phase": "done"})
+
+            arr_note = None
+            if all_removed and not dry_run and redownload:
+                job._record("bulk_progress", {**tally, "index": tally["done"], "title": "", "library": "",
+                                              "phase": "arr"})
+                arr_note = await self._arr_followup(job, last_batch or "bulk", all_removed, redownload)
+            elif all_removed and not dry_run:
+                job.log("[ARR] Re-download switched off; Radarr/Sonarr not contacted.")
+            if stop_reason:
+                job.log(f"[WARN] Bulk fix stopped: {stop_reason}")
+            await job.emit("bulk_summary", {**tally, "dry_run": dry_run, "stopped": stop_reason, "arr": arr_note})
+        except Exception as e:
+            logger.exception("bulk fix failed")
+            job.log(f"[ERROR] Bulk fix failed: {e}")
+            await job.emit("bulk_summary", {**tally, "dry_run": dry_run, "stopped": str(e), "arr": None})
         finally:
             self._finish_job(job)
 

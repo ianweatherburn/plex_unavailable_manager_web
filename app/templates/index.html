@@ -171,8 +171,18 @@
         <button type="button" class="btn btn--quiet btn--block" id="btn-scan-stop">Stop scan</button>
       </div>
 
+      <div class="card" id="health-bulk" hidden>
+        <div class="health-prog__head"><strong id="bulk-head">Fixing titles…</strong><span class="muted" id="bulk-count"></span></div>
+        <div class="hbar"><div class="hbar__top"><span id="bulk-current"></span><span id="bulk-togo"></span></div>
+          <div class="hbar__track"><div class="hbar__fill" id="bulk-fill" style="width:0%"></div></div></div>
+        <p class="muted small" id="bulk-stats"></p>
+        <button type="button" class="btn btn--quiet btn--block" id="btn-bulk-stop">Stop after this title</button>
+        <button type="button" class="btn btn--quiet btn--block" id="btn-bulk-close" hidden>Done</button>
+      </div>
+
       <div id="health-results" hidden>
         <div class="summary" id="health-summary"></div>
+        <button type="button" class="btn btn--primary btn--block" id="btn-bulk" hidden></button>
         <div class="chips" id="health-filter"></div>
         <div id="health-list" class="health-list"></div>
       </div>
@@ -269,6 +279,29 @@
       <div class="sheet__actions">
         <button type="button" class="btn btn--quiet" id="rv-cancel">Cancel</button>
         <button type="button" class="btn btn--danger" id="rv-go"></button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="bulk-dialog" class="sheet" aria-labelledby="bk-title">
+    <form method="dialog" class="sheet__body">
+      <div class="sheet__grip" aria-hidden="true"></div>
+      <div class="sheet__head">
+        <h2 id="bk-title" class="h2"></h2>
+        <span id="bk-mode" class="tag"></span>
+      </div>
+      <p class="sheet__lede" id="bk-lede"></p>
+      <ul class="bk-list" id="bk-list"></ul>
+      <label class="setting setting--card" id="bk-redownload-row">
+        <span class="setting__text">
+          <span class="setting__title">Re-download with Radarr/Sonarr</span>
+          <span class="muted">Rescan, monitor, then search, once at the end</span>
+        </span>
+        <input type="checkbox" id="bk-redownload" class="switch" />
+      </label>
+      <div class="sheet__actions">
+        <button type="button" class="btn btn--quiet" id="bk-cancel">Cancel</button>
+        <button type="button" class="btn btn--danger" id="bk-go"></button>
       </div>
     </form>
   </dialog>
