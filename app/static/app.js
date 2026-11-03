@@ -149,9 +149,22 @@
   $("#btn-reload").addEventListener("click", () => loadLibrary(true));
 
   let searchTimer = null;
-  $("#search").addEventListener("input", (e) => {
+  const searchBox = $("#search");
+  const searchClear = $("#search-clear");
+  function onSearch(immediate = false) {
+    searchClear.hidden = searchBox.value === "";
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => { state.query = e.target.value.trim().toLowerCase(); renderGrid(); }, 150);
+    const apply = () => { state.query = searchBox.value.trim().toLowerCase(); renderGrid(); };
+    immediate ? apply() : (searchTimer = setTimeout(apply, 150));
+  }
+  searchBox.addEventListener("input", () => onSearch());
+  searchBox.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && searchBox.value) { searchBox.value = ""; onSearch(true); }
+  });
+  searchClear.addEventListener("click", () => {
+    searchBox.value = "";
+    onSearch(true);
+    searchBox.focus();
   });
 
   function renderGrid() {
@@ -751,35 +764,47 @@
 
   // ── Settings / status ──────────────────────────────────────────────
   let lastStatus = null;
+  function plexLabel(s, ok) {
+    const p = s?.plex || {};
+    const who = p.name ? `${p.name}${p.version ? ` (Plex ${String(p.version).split("-")[0]})` : ""}` : "Plex";
+    return ok ? `${who} · ${p.host || ""} · connected` : `${p.host || "Plex"} · offline${s?.connection_error ? ` · ${s.connection_error}` : ""}`;
+  }
   function renderSettings() {
     const s = lastStatus;
-    $("#set-plex").textContent = s ? (s.connected ? "Connected" : `Offline${s.connection_error ? ": " + s.connection_error : ""}`) : "…";
+    $("#set-plex").textContent = s ? (s.connected
+      ? `Connected to ${s.plex?.name || "Plex"}${s.plex?.version ? ` (Plex ${String(s.plex.version).split("-")[0]})` : ""} at ${s.plex?.host || ""}`
+      : `Offline · ${s.plex?.host || ""}${s.connection_error ? ` · ${s.connection_error}` : ""}`) : "…";
     $("#set-safety").textContent = s?.safety
       ? (s.safety.ok ? `Active · link targets checked via ${s.safety.source === "infinidysk_db" ? "InfiniDysk database (read-only)" : s.safety.source}` : `Removal disabled: ${s.safety.error}`)
       : "…";
   }
-  function applyConn(ok, err) {
+  function applyConn(ok) {
     const pill = $("#conn-pill");
     pill.className = "pill " + (ok ? "pill--ok" : "pill--bad");
     $("#conn-text").textContent = ok ? "Plex connected" : "Plex offline";
-    $("#lib-conn").textContent = ok ? "Plex connected" : "Plex offline";
-    pill.title = ok ? "" : (err || "Tap to reconnect");
+    const label = plexLabel(lastStatus, ok) + (ok ? "" : " · tap to reconnect");
+    pill.title = label;
+    pill.setAttribute("aria-label", label);
   }
   async function refreshStatus() {
     try {
       lastStatus = await api("/api/status");
-      applyConn(lastStatus.connected, lastStatus.connection_error);
+      applyConn(lastStatus.connected);
       renderSettings();
       maybeAttach(lastStatus.job);
     } catch (_) {}
   }
   async function reconnect() {
-    try { const r = await api("/api/reconnect", {}); applyConn(r.connected, r.connection_error); toast(r.connected ? "Reconnected to Plex." : "Still can't reach Plex.", !r.connected); }
+    try { const r = await api("/api/reconnect", {}); toast(r.connected ? "Reconnected to Plex." : "Still can't reach Plex.", !r.connected); }
     catch (e) { toast(e.message, true); }
     refreshStatus();
   }
   $("#btn-reconnect").addEventListener("click", reconnect);
-  $("#conn-pill").addEventListener("click", reconnect);
+  // Connected: the pill opens Settings (full details live there; the hover title shows them too).
+  // Offline: it retries the connection.
+  $("#conn-pill").addEventListener("click", () => {
+    if (lastStatus && !lastStatus.connected) reconnect(); else location.hash = "#settings";
+  });
 
   // Follow a remove job this page did not start (reload, or iOS dropped the tab).
   async function maybeAttach(job) {

@@ -366,6 +366,18 @@ class JobManager:
                 return False, str(e)
         return True, ""
 
+    def plex_info(self) -> dict:
+        """Server identity for the connection pill and Settings (no secrets)."""
+        info = {"url": self.config.plex_url, "host": self.config.plex_url.split("//")[-1].rstrip("/"),
+                "name": None, "version": None}
+        if self.plex is not None:
+            try:
+                info["name"] = getattr(self.plex.server, "friendlyName", None)
+                info["version"] = getattr(self.plex.server, "version", None)
+            except Exception:
+                pass
+        return info
+
     def safety_status(self) -> dict:
         return {"ok": self.safety_error is None, "error": self.safety_error,
                 "source": self.config.target_source}

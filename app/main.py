@@ -138,7 +138,7 @@ async def index(request: Request):
         "default_type": config.default_type,
         "default_dry_run": config.default_dry_run,
         "search_mode": config.search_after_purge_mode,
-        "plex_host": config.plex_url.split("//")[-1].split(":")[0],
+        "plex_host": config.plex_url.split("//")[-1].rstrip("/"),
         "plex_url": config.plex_url,
         "version": __version__,
         "app_name": config.app_name,
@@ -164,6 +164,7 @@ async def status(request: Request):
         "busy": manager.is_busy(),
         "job": manager.latest_job_info(),
         "safety": manager.safety_status(),
+        "plex": manager.plex_info(),
     }
 
 

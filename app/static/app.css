@@ -97,7 +97,23 @@ a:hover { color: var(--accent-hi); }
 .toast--error { background: #4a2420; color: #ffd6cf; }
 
 /* ── Navigation ──────────────────────────────────────────── */
-.topnav { display: none; }
+.topnav { display: flex; align-items: center; gap: 12px; padding: 0 16px; height: 52px;
+  border-bottom: 1px solid var(--line-soft); background: var(--bg); }
+.topnav__brand { display: inline-flex; align-items: center; gap: 10px; color: var(--text); min-width: 0; min-height: 44px; }
+.topnav__brand:hover { color: var(--text); }
+.brand-mark { width: 28px; height: 28px; color: var(--accent); flex-shrink: 0; }
+.topnav__name { font-weight: 700; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.topnav__ver { font-size: 12px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.topnav__link { display: none; }
+.topnav__spacer { flex: 1; }
+#view-settings { padding-top: 16px; }
+/* Phones: the pill is just a status dot (full details on hover/long-press title and in Settings) */
+@media (max-width: 899px) {
+  .topnav__ver { display: none; }
+  .pill { width: 44px; height: 44px; padding: 0; justify-content: center; }
+  .pill__dot { width: 10px; height: 10px; border-radius: 5px; }
+  #conn-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+}
 .tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 40; display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr)); background: #1a1c1f; border-top: 1px solid var(--line-soft);
   height: calc(var(--tabbar-h) + env(safe-area-inset-bottom)); padding-bottom: env(safe-area-inset-bottom); }
@@ -127,7 +143,11 @@ a:hover { color: var(--accent-hi); }
 .chips--sub .chip { height: 32px; font-size: 13px; }
 .search { height: 44px; border-radius: 12px; background: var(--surface); display: flex; align-items: center;
   gap: 8px; padding: 0 12px; color: var(--muted); margin-bottom: 14px; }
-.search input { background: transparent; border: 0; outline: none; width: 100%; font-size: 15px; color: var(--text); }
+.search input { background: transparent; border: 0; outline: none; width: 100%; font-size: 16px; color: var(--text); }
+.search input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+.search__clear { width: 32px; height: 32px; margin-right: -6px; border-radius: 16px; border: 0; flex-shrink: 0;
+  background: var(--raised); color: var(--text-2); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.search__clear .ico { width: 16px; height: 16px; }
 
 /* ── Posters ─────────────────────────────────────────────── */
 .poster-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 16px 12px; }
@@ -308,13 +328,21 @@ a:hover { color: var(--accent-hi); }
 /* ── Wide screens ────────────────────────────────────────── */
 @media (min-width: 900px) {
   .tabbar { display: none; }
-  .topnav { display: flex; align-items: center; gap: 22px; padding: 0 24px; height: 56px; position: sticky; top: 0; z-index: 30;
-    background: rgba(22,24,27,.92); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line-soft); }
+  .topnav { gap: 22px; padding: 0 24px; height: 56px; position: sticky; top: 0; z-index: 30;
+    background: rgba(22,24,27,.92); backdrop-filter: blur(8px); }
   .mode-banner { position: static; }
-  .topnav__brand { font-weight: 700; font-size: 15px; color: var(--text); }
-  .topnav__link { color: var(--muted); font-weight: 600; font-size: 14px; padding: 8px 0; border-bottom: 2px solid transparent; }
+  .topnav__brand { margin-right: 8px; }
+  .topnav__link { display: inline-block; color: var(--muted); font-weight: 600; font-size: 14px; padding: 8px 0; border-bottom: 2px solid transparent; }
   .topnav__link.is-on { color: var(--text); border-bottom-color: var(--accent); }
   .topnav__spacer { flex: 1; }
+#view-settings { padding-top: 16px; }
+/* Phones: the pill is just a status dot (full details on hover/long-press title and in Settings) */
+@media (max-width: 899px) {
+  .topnav__ver { display: none; }
+  .pill { width: 44px; height: 44px; padding: 0; justify-content: center; }
+  .pill__dot { width: 10px; height: 10px; border-radius: 5px; }
+  #conn-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+}
   .views { padding-bottom: 40px; }
   .view { padding: 0 24px; }
   .view--item { padding: 0; }
