@@ -36,6 +36,24 @@ def _stable_client_id(product: str) -> str:
     return hashlib.sha1(f"pum:{product}".encode("utf-8")).hexdigest()
 
 
+def identity_headers(product: str = PLEX_PRODUCT, version: str = "") -> Dict[str, str]:
+    """How this app introduces itself to Plex (device list, "new device" notifications)."""
+    return {
+        "X-Plex-Product": PLEX_PRODUCT,
+        "X-Plex-Version": str(version or "0"),
+        "X-Plex-Client-Identifier": _stable_client_id(PLEX_PRODUCT),
+        "X-Plex-Device": "Docker",
+        "X-Plex-Device-Name": (product or "").strip() or PLEX_PRODUCT,
+        "X-Plex-Platform": "Linux",
+        "X-Plex-Provides": "controller",
+    }
+
+
+def apply_plexapi_identity(headers: Dict[str, str]) -> None:
+    import plexapi
+    plexapi.BASE_HEADERS.update({k: v for k, v in headers.items() if k != "X-Plex-Token"})
+
+
 class PlexHandler:
     """Handles all Plex server interactions."""
 
@@ -57,16 +75,13 @@ class PlexHandler:
         # the raw urllib calls below. The X-Plex-Client-Identifier stays derived
         # from the DEFAULT product name so renaming the app via APP_NAME doesn't
         # register a brand-new Plex device each time.
-        product_label = f"{self.product} {self.version}".strip()
-        self._identity_headers: Dict[str, str] = {
-            "X-Plex-Product": product_label,
-            "X-Plex-Version": str(self.version),
-            "X-Plex-Client-Identifier": _stable_client_id(PLEX_PRODUCT),
-            "X-Plex-Device": "Linux",
-            "X-Plex-Device-Name": self.product,
-            "X-Plex-Platform": "Docker",
-            "X-Plex-Provides": "controller",
-        }
+        self._identity_headers: Dict[str, str] = identity_headers(self.product, self.version)
+
+        # plexapi adds its own BASE_HEADERS to every request, and those override session headers:
+        # device name = container hostname, identifier = MAC-derived (changes when the container is
+        # recreated, so Plex announces a "new device"). Overwrite them in place (other plexapi modules
+        # hold a reference to the same dict).
+        apply_plexapi_identity(self._identity_headers)
 
         # plexapi client with our identity headers baked into its session.
         session = requests.Session()

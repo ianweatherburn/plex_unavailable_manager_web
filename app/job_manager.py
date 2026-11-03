@@ -28,7 +28,7 @@ from collections import deque
 from typing import Dict, List, Optional, Any
 
 from core.config import Config
-from core.plex_handler import PlexHandler, PLEX_PRODUCT, _stable_client_id
+from core.plex_handler import PlexHandler, PLEX_PRODUCT, _stable_client_id, identity_headers
 from core.arr_handler import ArrHandler
 from core.pushover import PushoverClient
 from core.safety.audit import AuditEntry, AuditLog
@@ -328,7 +328,7 @@ class JobManager:
             self._guarded = PlexClient(
                 self.config.plex_url, self.config.plex_token,
                 _stable_client_id(PLEX_PRODUCT), timeout=self.config.plex_timeout,
-                product=f"{self.config.app_name} {__version__}")
+                product=PLEX_PRODUCT, identity=identity_headers(self.config.app_name, __version__))
         return self._guarded
 
     def target_index(self):

@@ -107,11 +107,14 @@ def parse_item(meta: dict[str, Any]) -> PlexItem:
 class PlexClient:
     def __init__(self, base_url: str, token: str, client_identifier: str,
                  transport: httpx.BaseTransport | None = None, timeout: float = 60,
-                 product: str = "Plex Unavailable Manager"):
+                 product: str = "Plex Unavailable Manager", identity: dict[str, str] | None = None):
+        headers = {"X-Plex-Client-Identifier": client_identifier, "X-Plex-Product": product,
+                   "X-Plex-Device-Name": product}
+        headers.update(identity or {})
+        headers.update({"Accept": "application/json", "X-Plex-Token": token})
         self._http = httpx.Client(
             base_url=base_url.rstrip("/"), timeout=timeout, transport=transport,
-            headers={"Accept": "application/json", "X-Plex-Token": token,
-                     "X-Plex-Client-Identifier": client_identifier, "X-Plex-Product": product},
+            headers=headers,
             event_hooks={"request": [_guard]})
 
     def close(self) -> None:
