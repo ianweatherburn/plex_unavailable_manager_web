@@ -479,11 +479,32 @@ class JobManager:
         finally:
             self._finish_job(job)
 
+    async def _arr_target(self, job: "Job", it) -> "_ArrTarget":
+        """What the v2 ARR helpers need (title, year, a file path for the TMDb id), built without
+        relying on the item still existing in Plex.
+
+        Movies: everything comes from the pre-removal read (title, year, and the file path, whose
+        folder carries {tmdb-…}). Episodes: the show is looked up (it normally still exists); if it
+        has gone too, fall back to the show title from the episode, matched without a year.
+        """
+        if it.type != "episode":
+            return _ArrTarget(it.title, it.year,
+                              [_ArrMedia([_ArrPart(p.file) for p in m.parts]) for m in it.media])
+        try:
+            show = await asyncio.to_thread(self.plex.server.fetchItem, int(it.grandparent_rating_key))
+            return _ArrTarget(show.title, getattr(show, "year", None), [])
+        except Exception as e:
+            job.log(f"[ARR] Show '{it.grandparent_title}' is no longer in Plex ({e}); "
+                    f"matching Radarr/Sonarr by title only.")
+            return _ArrTarget(it.grandparent_title or it.title, None, [])
+
     async def _arr_followup(self, job: "Job", batch_id: str, removed: list, redownload: bool) -> str:
         """Rescan (and optionally monitor + search) in Radarr/Sonarr for what was removed.
 
-        Reuses the v2 ARR flow unchanged; it expects plexapi objects, so the affected show/movie is
-        fetched once each. Failures are logged and audited, never raised.
+        Reuses the v2 ARR flow unchanged. The title/year/TMDb details it needs come from the Plex
+        read taken just BEFORE removal (see _arr_target), because removing an item's last file
+        makes Plex drop the item, so it can no longer be fetched afterwards. Failures are logged
+        and audited, never raised.
         """
         keys = [f"{o.selection.rating_key}:{o.selection.media_id}" for o in removed]
         label = "Asking Radarr/Sonarr to re-download" if redownload else "Asking Radarr/Sonarr to rescan"
@@ -497,12 +518,7 @@ class JobManager:
             it = o.item
             top_key = it.grandparent_rating_key if it.type == "episode" else it.rating_key
             if top_key not in affected:
-                try:
-                    obj = await asyncio.to_thread(self.plex.server.fetchItem, int(top_key))
-                    affected[top_key] = (obj, it.library_section_title)
-                except Exception as e:
-                    job.log(f"[WARN] Could not load '{it.grandparent_title or it.title}' for Radarr/Sonarr: {e}")
-                    continue
+                affected[top_key] = (await self._arr_target(job, it), it.library_section_title)
             if it.type == "episode" and it.parent_index is not None:
                 seasons.setdefault(top_key, set()).add(int(it.parent_index))
                 if it.index is not None:
@@ -517,7 +533,8 @@ class JobManager:
                     await asyncio.sleep(debounce)
                 await self._refresh_arr_items(job, affected)
                 if not self._rescan_commands:
-                    note = "Radarr/Sonarr: no matching title found (check LIBRARY_MAPPINGS and API keys)"
+                    note = ("Radarr/Sonarr has no matching entry, so nothing was re-downloaded. Add it there, "
+                            "or check LIBRARY_MAPPINGS and the API keys")
                 else:
                     note = "Rescanned in Radarr/Sonarr"
                 if redownload and self._rescan_commands:
@@ -913,6 +930,26 @@ class JobManager:
         self.purged_items = {}
         self._rescan_commands = {}
         await job.emit("arr_search_result", {"pending_arr_search": 0})
+
+
+class _ArrPart:
+    def __init__(self, file: str):
+        self.file = file
+
+
+class _ArrMedia:
+    def __init__(self, parts: list):
+        self.parts = parts
+
+
+class _ArrTarget:
+    """Minimal stand-in for a plexapi Movie/Show, carrying only what the v2 ARR flow reads."""
+
+    def __init__(self, title: str, year, media: list):
+        self.title = title
+        if year:
+            self.year = year  # the v2 helpers test hasattr(obj, "year")
+        self.media = media
 
 
 class _NullIndex:
