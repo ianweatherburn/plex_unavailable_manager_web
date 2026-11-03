@@ -309,6 +309,7 @@ class JobManager:
                 items.append({
                     "id": str(obj.ratingKey),
                     "title": obj.title,
+                    "original_title": getattr(obj, "originalTitle", None),  # also searchable
                     "year": getattr(obj, "year", None),
                     "library_name": section.title,
                     "thumb": getattr(obj, "thumb", None),

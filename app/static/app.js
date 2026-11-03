@@ -154,7 +154,7 @@
   function onSearch(immediate = false) {
     searchClear.hidden = searchBox.value === "";
     clearTimeout(searchTimer);
-    const apply = () => { state.query = searchBox.value.trim().toLowerCase(); renderGrid(); };
+    const apply = () => { state.query = searchBox.value.trim(); state.queryKey = searchKey(state.query); renderGrid(); };
     immediate ? apply() : (searchTimer = setTimeout(apply, 150));
   }
   searchBox.addEventListener("input", () => onSearch());
@@ -183,13 +183,35 @@
     renderMore();
   }
 
+  // Search matching ignores case, accents and punctuation: "the handmaids tale" finds
+  // "The Handmaid's Tale", "careme" finds "Carême", "spiderman" finds "Spider-Man", and
+  // "law and order" finds "Law & Order". Also compared with spaces removed.
+  function searchKey(text) {
+    const words = String(text || "")
+      .normalize("NFKD").replace(/\p{M}/gu, "")            // strip accents
+      .toLowerCase()
+      .replace(/&/g, " and ")
+      .replace(/['’‘`´ʼ]/g, "")                            // apostrophes join: handmaid's -> handmaids
+      .replace(/[\p{P}\p{S}]/gu, " ")                     // other punctuation/symbols separate words
+      .replace(/\s+/g, " ").trim();
+    return { words, compact: words.replace(/ /g, "") };
+  }
+  function matches(it, q) {
+    if (!q || !q.words) return true;
+    if (!it._key) {
+      const keys = [it.title, it.original_title].filter(Boolean).map(searchKey);
+      it._key = { words: keys.map((k) => k.words).join(" | "), compact: keys.map((k) => k.compact).join("|") };
+    }
+    return it._key.words.includes(q.words) || it._key.compact.includes(q.compact);
+  }
+
   // In "All", the same title held in several libraries (Shows + Shows 4K) is one poster: Plex gives
   // both the same match id (guid). Picking a single library chip shows that library's items only.
   function libBadge(name) { return /4k|uhd|2160/i.test(name || "") ? "4K" : "HD"; }
   function displayItems(lib) {
     const items = lib.items.filter((it) =>
       (state.section === "all" || it.library_name === state.section) &&
-      (!state.query || it.title.toLowerCase().includes(state.query)));
+      (!state.query || matches(it, state.queryKey)));
     const merge = state.section === "all" && lib.sections.length > 1;
     const out = [], byGuid = new Map();
     items.forEach((it) => {
