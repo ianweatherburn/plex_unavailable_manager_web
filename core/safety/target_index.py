@@ -12,6 +12,7 @@ index per scan.
 """
 from __future__ import annotations
 
+import logging
 import os
 import posixpath
 import re
@@ -21,6 +22,8 @@ from urllib.parse import quote, unquote, urlparse
 from xml.etree import ElementTree
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 
 class TargetIndexError(RuntimeError):
@@ -106,6 +109,12 @@ class InfiniDyskDbIndex:
             raise TargetIndexError(f"cannot open InfiniDysk DB read-only: {e}") from e
 
     def check_schema(self) -> None:
+        try:
+            self._check_schema()
+        except sqlite3.Error as e:
+            raise TargetIndexError(f"InfiniDysk schema check failed: {e}") from e
+
+    def _check_schema(self) -> None:
         with self._connect() as conn:
             info = list(conn.execute("PRAGMA table_info(DavItems)"))
             cols = {r[1] for r in info}
@@ -135,9 +144,13 @@ class InfiniDyskDbIndex:
         if self._indexed and self._indexed["Id"] and self._mixed_case_ids:
             # Ids are GUIDs stored all upper or all lower case. If no row has mixed casing, the
             # indexed IN (lower, upper) probe is complete and a miss needs no slow re-check.
-            with self._connect() as conn:
-                self._mixed_case_ids = conn.execute(
-                    "SELECT 1 FROM DavItems WHERE Id <> upper(Id) AND Id <> lower(Id) LIMIT 1").fetchone() is not None
+            try:
+                with self._connect() as conn:
+                    self._mixed_case_ids = conn.execute(
+                        "SELECT 1 FROM DavItems WHERE Id <> upper(Id) AND Id <> lower(Id) LIMIT 1").fetchone() is not None
+            except sqlite3.Error as e:      # keep the safe (slower) re-check on misses
+                logger.warning("InfiniDysk mixed-case check failed (%s); misses will be re-checked", e)
+                self._mixed_case_ids = True
         self._trusted = True
 
     def _query(self, kind: str, key: str) -> bool:
@@ -150,11 +163,15 @@ class InfiniDyskDbIndex:
             try:
                 if kind == "id":
                     if self._indexed["Id"]:
-                        if conn.execute("SELECT 1 FROM DavItems WHERE Id IN (?, ?) LIMIT 1",
-                                        (key, key.upper())).fetchone():
-                            return True
-                        if not self._mixed_case_ids:
-                            return False
+                        try:
+                            if conn.execute("SELECT 1 FROM DavItems WHERE Id IN (?, ?) LIMIT 1",
+                                            (key, key.upper())).fetchone():
+                                return True
+                            if not self._mixed_case_ids:
+                                return False
+                        except sqlite3.Error as e:
+                            logger.warning("InfiniDysk indexed lookup failed (%s); using the full-match query", e)
+                            self._indexed["Id"] = False
                     return conn.execute("SELECT 1 FROM DavItems WHERE lower(Id) = ? LIMIT 1", (key,)).fetchone() is not None
                 return conn.execute(f"SELECT 1 FROM DavItems WHERE {col} = ? LIMIT 1", (key,)).fetchone() is not None
             except sqlite3.Error as e:
@@ -199,22 +216,44 @@ class InfiniDyskDbIndex:
     def exists(self, target: str) -> bool:
         kind, key = self.parse(target)
         if self._ids is None:
-            if not self._trusted:
-                self.ensure_trustworthy()
-            assert self._indexed is not None
-            slow = not self._indexed["Id" if kind == "id" else "Path"]
-            self._lookups += 1
-            if slow and self._lookups > self.AUTO_LOAD_AFTER:
-                self.load()
+            try:
+                if not self._trusted:
+                    self.ensure_trustworthy()
+                assert self._indexed is not None
+                slow = not self._indexed["Id" if kind == "id" else "Path"]
+                self._lookups += 1
+                if not (slow and self._lookups > self.AUTO_LOAD_AFTER):
+                    return self._query(kind, key)
+            except TargetIndexError as e:
+                # Direct lookups don't work on this DB: fall back to reading it once (the v3.5 way).
+                # load() applies the same schema and size checks and raises if it can't be trusted.
+                logger.warning("InfiniDysk direct lookup failed (%s); reading the whole index instead", e)
+                try:
+                    self.load()
+                except TargetIndexError as e2:
+                    raise TargetIndexError(f"{e2} (direct lookup also failed: {e})") from e2
             else:
-                return self._query(kind, key)
+                self.load()
         assert self._ids is not None and self._paths is not None
         return key in (self._ids if kind == "id" else self._paths)
 
     def confirm_absent(self, target: str) -> bool:
         """Always a fresh query, never the loaded copy: used right before a link is removed."""
         kind, key = self.parse(target)
-        return not self._query(kind, key)
+        try:
+            return not self._query(kind, key)
+        except TargetIndexError as e:
+            if not self.loaded:
+                raise
+            # The DB was validated by a successful load(): use the plain single-row query.
+            logger.warning("InfiniDysk confirm failed (%s); retrying with the plain query", e)
+            sql = ("SELECT 1 FROM DavItems WHERE lower(Id) = ? LIMIT 1" if kind == "id"
+                   else "SELECT 1 FROM DavItems WHERE Path = ? LIMIT 1")
+            try:
+                with self._connect() as conn:
+                    return conn.execute(sql, (key,)).fetchone() is None
+            except sqlite3.Error as e2:
+                raise TargetIndexError(f"InfiniDysk query failed: {e2}") from e2
 
 
 def _propfind_only(request: httpx.Request) -> None:

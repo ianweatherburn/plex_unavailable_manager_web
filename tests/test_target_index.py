@@ -171,3 +171,22 @@ def test_db_index_unindexed_switches_to_full_load(tmp_path):
     for _ in range(idx.AUTO_LOAD_AFTER + 2):
         assert idx.exists(ids_target(GUID))
     assert idx.loaded
+
+
+def test_db_index_falls_back_to_full_load_when_direct_lookups_fail(tmp_path, monkeypatch):
+    db = _pk_db(tmp_path, [(GUID.upper(), "/content/shows/a.mkv", "a", 2)])
+    idx = InfiniDyskDbIndex(str(db), M, min_expected=100)
+
+    def broken():
+        raise TargetIndexError("InfiniDysk query failed: simulated")
+    monkeypatch.setattr(idx, "ensure_trustworthy", broken)
+    assert idx.exists(ids_target(GUID)) and idx.loaded
+    assert not idx.exists(ids_target("dddddddd-3333-3333-3333-333333333333"))
+    assert idx.confirm_absent(ids_target("dddddddd-3333-3333-3333-333333333333"))
+    assert not idx.confirm_absent(ids_target(GUID))
+
+
+def test_db_index_reports_both_errors_when_everything_fails(tmp_path):
+    db = _pk_db(tmp_path, [(GUID.upper(), "/content/shows/a.mkv", "a", 2)], filler=3)
+    with pytest.raises(TargetIndexError, match="refusing to trust"):
+        InfiniDyskDbIndex(str(db), M, min_expected=100).exists(ids_target(GUID))

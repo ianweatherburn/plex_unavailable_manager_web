@@ -50,6 +50,9 @@ def _version(fs: FsGuard, m: PlexMedia, item: PlexItem) -> dict[str, Any]:
     detail = _DETAIL.get(cls)
     if detail is None:
         why = next((_WHY[p.state] for p in probes if p.state in _WHY), reason)
+        err = next((p.detail for p in probes if p.state is DiskState.UNKNOWN and p.detail), None)
+        if err:
+            why = f"{why} ({err})"
         detail = f"Can't verify · {why}"
     return {
         "rating_key": item.rating_key,          # the Plex item (movie/episode) this version belongs to
