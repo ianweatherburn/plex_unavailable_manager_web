@@ -729,6 +729,13 @@ class JobManager:
     def _good_copy_selections(check: dict) -> tuple:
         """From a fresh check: the missing versions whose own movie/episode keeps a version that
         plays. Versions that are an item's only copy are never chosen (they'd remove it from Plex)."""
+        return JobManager._bulk_selections(check, "good")
+
+    @staticmethod
+    def _bulk_selections(check: dict, mode: str) -> tuple:
+        """mode "good": missing versions whose own movie/episode keeps a version that plays.
+        mode "last": missing versions of movies/episodes with NO playable version (removing them takes
+        the movie/episode out of Plex). Each mode returns the other mode's count as `left`."""
         picked, left = [], 0
         for season in check.get("seasons", []):
             for ep in season["episodes"]:
@@ -737,7 +744,7 @@ class JobManager:
                         continue
                     keeps = any(o["class"] == VersionClass.AVAILABLE.value and o["rating_key"] == v["rating_key"]
                                 for o in ep["versions"])
-                    if keeps:
+                    if keeps == (mode == "good"):
                         picked.append(Selection(int(v["rating_key"]), int(v["media_id"])))
                     else:
                         left += 1
@@ -750,28 +757,35 @@ class JobManager:
             return {"ok": False, "error": self.safety_error or "Audit log unavailable."}
         if not payload.get("confirmed"):
             return {"ok": False, "error": "Not confirmed."}
+        mode = payload.get("mode", "good")
+        if mode not in ("good", "last"):
+            return {"ok": False, "error": "Unknown mode."}
+        if mode == "last" and not payload.get("acknowledge_last_versions"):
+            return {"ok": False, "error": "Removing last copies needs your acknowledgement."}
+        field = "with_good_copy" if mode == "good" else "only_copy"
         latest = self.latest_scan() or {}
         wanted = {(str(t.get("library")), int(t.get("rating_key"))) for t in payload.get("titles", [])
                   if t.get("rating_key") is not None}
-        rows = [r for r in latest.get("rows", []) if r.get("with_good_copy")
+        rows = [r for r in latest.get("rows", []) if r.get(field)
                 and (r["library"], int(r["rating_key"])) in wanted]
         if not rows:
-            return {"ok": False, "error": "No titles with a good copy to fix."}
+            return {"ok": False, "error": "No matching titles to fix."}
         dry_run = self.config.default_dry_run if payload.get("dry_run") is None else bool(payload["dry_run"])
         redownload = bool(payload.get("redownload")) and self.config.search_after_purge_mode != "off"
         job = self.new_job("bulk")
         self._active_job = job
-        asyncio.ensure_future(self._run_bulk(job, rows, dry_run, redownload))
-        return {"ok": True, "job_id": job.id, "titles": len(rows), "dry_run": dry_run}
+        asyncio.ensure_future(self._run_bulk(job, rows, dry_run, redownload, mode))
+        return {"ok": True, "job_id": job.id, "titles": len(rows), "dry_run": dry_run, "mode": mode}
 
-    async def _run_bulk(self, job: "Job", rows: List[dict], dry_run: bool, redownload: bool) -> None:
+    async def _run_bulk(self, job: "Job", rows: List[dict], dry_run: bool, redownload: bool,
+                        mode: str = "good") -> None:
         total = len(rows)
         tally = {"done": 0, "total": total, "removed": 0, "skipped": 0, "errors": 0,
-                 "left_only_copy": 0, "fixed_titles": 0, "nothing_to_do": 0, "dry_run": dry_run,
+                 "left_other": 0, "mode": mode, "fixed_titles": 0, "nothing_to_do": 0, "dry_run": dry_run,
                  "timed_out": []}
         all_removed, last_batch, stop_reason = [], None, None
-        mode = "PRACTICE (dry run)" if dry_run else "LIVE"
-        job.log(f"[BULK] {mode}: fixing {total} title(s) where a good copy remains.")
+        what = "where a good copy remains" if mode == "good" else "with LAST copies (they leave Plex)"
+        job.log(f"[BULK] {'PRACTICE (dry run)' if dry_run else 'LIVE'}: fixing {total} title(s) {what}.")
         try:
             for i, row in enumerate(rows):
                 if job.cancelled:
@@ -787,7 +801,7 @@ class JobManager:
                         index.load()
                     guard = self.fs_guard(index)
                     check = check_item(self.guarded_plex(), guard, rk)
-                    picked, left = self._good_copy_selections(check)
+                    picked, left = self._bulk_selections(check, mode)
                     if not picked:
                         return None, left
                     ex = Executor(self.guarded_plex(), self.fs_guard(index), self.audit, dry_run=dry_run,
@@ -796,7 +810,8 @@ class JobManager:
                                   cancelled=lambda: job.cancelled,
                                   check_timeout=self.config.plex_check_timeout)
                     return ex.run(BatchRequest(selections=picked, confirmed=True,
-                                               acknowledge_last_versions=False, actor="web-bulk")), left
+                                               acknowledge_last_versions=(mode == "last"),
+                                               actor="web-bulk")), left
 
                 try:
                     result, left = await asyncio.to_thread(_one)
@@ -808,10 +823,10 @@ class JobManager:
                     tally["errors"] += 1
                     stop_reason = f"{where}: {e}"
                     break
-                tally["left_only_copy"] += left
+                tally["left_other"] += left
                 if result is None:
                     tally["nothing_to_do"] += 1
-                    job.log(f"[BULK] {where}: nothing with a good copy to remove now.")
+                    job.log(f"[BULK] {where}: nothing of this kind to remove now.")
                 else:
                     last_batch = result.batch_id
                     removed = [o for o in result.outcomes if o.status in ("deleted", "dry_run")]

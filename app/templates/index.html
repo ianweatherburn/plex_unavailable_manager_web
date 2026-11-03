@@ -182,7 +182,10 @@
 
       <div id="health-results" hidden>
         <div class="summary" id="health-summary"></div>
-        <button type="button" class="btn btn--primary btn--block" id="btn-bulk" hidden></button>
+        <div class="bulk-row" id="bulk-row" hidden>
+          <button type="button" class="btn btn--primary" id="btn-bulk" data-mode="good" hidden></button>
+          <button type="button" class="btn btn--danger" id="btn-bulk-last" data-mode="last" hidden></button>
+        </div>
         <div class="chips" id="health-filter"></div>
         <div id="health-list" class="health-list"></div>
       </div>
@@ -298,6 +301,10 @@
           <span class="muted">Rescan, monitor, then search, once at the end</span>
         </span>
         <input type="checkbox" id="bk-redownload" class="switch" />
+      </label>
+      <label class="ack" id="bk-ack-row" hidden>
+        <input type="checkbox" id="bk-ack" />
+        <span id="bk-ack-text"></span>
       </label>
       <div class="sheet__actions">
         <button type="button" class="btn btn--quiet" id="bk-cancel">Cancel</button>

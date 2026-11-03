@@ -1011,10 +1011,17 @@
     }).join("");
 
     const rows = L.rows.filter((r) => health.filter === "all" || r.library === health.filter);
-    const eligible = bulkEligible();
-    const bb = $("#btn-bulk");
-    bb.hidden = !eligible.length || !!health.following;
-    bb.textContent = `Fix ${plural(eligible.length, "title")} with a good copy${health.filter === "all" ? "" : ` in ${health.filter}`}`;
+    let anyBulk = false, shown = 0;
+    [["good", "#btn-bulk"], ["last", "#btn-bulk-last"]].forEach(([mode, sel]) => {
+      const n = bulkEligible(mode).length;
+      const b = $(sel);
+      b.hidden = !n || !!health.following;
+      anyBulk = anyBulk || !b.hidden;
+      shown += b.hidden ? 0 : 1;
+      b.textContent = `${BULK[mode].icon} Fix ${plural(n, "title")} with ${BULK[mode].label}`;
+    });
+    $("#bulk-row").hidden = !anyBulk;
+    $("#bulk-row").classList.toggle("bulk-row--one", shown === 1);
     $("#health-list").innerHTML = rows.map((r) => {
       const miss = r.type === "movie"
         ? (r.missing_files === 1 ? "Missing file" : `${r.missing_files} missing files`)
@@ -1041,33 +1048,53 @@
     }).join("");
   }
   // ── Health: bulk fix of titles that keep a good copy ───────────────
-  function bulkEligible() {
-    const L = health.latest;
-    return (L?.rows || []).filter((r) => r.with_good_copy && (health.filter === "all" || r.library === health.filter));
+  const BULK = {
+    good: { field: "with_good_copy", icon: "⚠️", label: "Good Copy" },
+    last: { field: "only_copy", icon: "☠️", label: "Last Copy" },
+  };
+  let bulkMode = "good";
+  function bulkEligible(mode = bulkMode) {
+    const L = health.latest, f = BULK[mode].field;
+    return (L?.rows || []).filter((r) => r[f] && (health.filter === "all" || r.library === health.filter));
   }
-  $("#btn-bulk").addEventListener("click", () => {
-    const rows = bulkEligible();
+  function openBulk(mode) {
+    bulkMode = mode;
+    const rows = bulkEligible(mode);
     if (!rows.length) return;
-    const onlyCopy = rows.reduce((a, r) => a + (r.only_copy || 0), 0);
-    $("#bk-title").textContent = `Fix ${plural(rows.length, "title")}?`;
-    const mode = $("#bk-mode");
-    mode.textContent = state.practice ? "PRACTICE" : "LIVE";
-    mode.className = "tag " + (state.practice ? "tag--practice" : "tag--live");
-    $("#bk-lede").textContent = "One title at a time, each is checked again and fixed as if you'd tapped Fix automatically, "
-      + "but only files whose episode or movie still has a good copy are removed, so nothing leaves Plex."
-      + (onlyCopy ? ` ${plural(onlyCopy, "episode")} that would lose ${onlyCopy === 1 ? "its" : "their"} only copy ${onlyCopy === 1 ? "is" : "are"} left for you.` : "")
-      + " It runs in the background; you can leave this screen.";
+    const last = mode === "last";
+    const other = rows.reduce((a, r) => a + ((last ? r.with_good_copy : r.only_copy) || 0), 0);
+    const leaving = rows.reduce((a, r) => a + (r.only_copy || 0), 0);
+    $("#bk-title").textContent = `${BULK[mode].icon} Fix ${plural(rows.length, "title")} with ${BULK[mode].label}?`;
+    const tag = $("#bk-mode");
+    tag.textContent = state.practice ? "PRACTICE" : "LIVE";
+    tag.className = "tag " + (state.practice ? "tag--practice" : "tag--live");
+    const tail = " It runs in the background, one title at a time; you can leave this screen.";
+    $("#bk-lede").textContent = last
+      ? "Each title is checked again, then the missing files that are the LAST copy Plex has are removed. "
+        + "Those movies and episodes leave your library, with their watch history. "
+        + (other ? `${plural(other, "episode")} with a good copy ${other === 1 ? "is" : "are"} left for the ⚠️ button.` : "") + tail
+      : "Each title is checked again and fixed as if you'd tapped Fix automatically, but only files whose episode or "
+        + "movie still has a good copy are removed, so nothing leaves Plex."
+        + (other ? ` ${plural(other, "episode")} that would lose ${other === 1 ? "its" : "their"} only copy ${other === 1 ? "is" : "are"} left for the ☠️ button.` : "") + tail;
     const show = rows.slice(0, 8);
-    $("#bk-list").innerHTML = show.map((r) => `<li><span>${esc(r.title)}</span><span class="muted">${esc(r.library)} · ${r.type === "movie" ? "movie" : plural(r.with_good_copy, "episode")}</span></li>`).join("")
+    const count = (r) => r.type === "movie" ? "movie" : plural(last ? r.only_copy : r.with_good_copy, "episode");
+    $("#bk-list").innerHTML = show.map((r) => `<li><span>${esc(r.title)}</span><span class="muted">${esc(r.library)} · ${count(r)}</span></li>`).join("")
       + (rows.length > show.length ? `<li class="muted">and ${rows.length - show.length} more</li>` : "");
     $("#bk-redownload-row").hidden = searchMode === "off";
     $("#bk-redownload").checked = searchMode !== "off" && state.settings.redownload_default;
+    const ack = $("#bk-ack");
+    $("#bk-ack-row").hidden = !last;
+    ack.checked = false;
+    $("#bk-ack-text").textContent = `I understand ${plural(leaving, "movie or episode", "movies and episodes")} will leave Plex${state.practice ? " (practice run: nothing is removed)" : ""}.`;
     const go = $("#bk-go");
-    go.disabled = false;
+    go.disabled = last;
     go.textContent = state.practice ? `Practice run (${rows.length})` : `Fix ${plural(rows.length, "title")}`;
     go.className = "btn " + (state.practice ? "btn--primary" : "btn--danger");
     $("#bulk-dialog").showModal();
-  });
+  }
+  $("#btn-bulk").addEventListener("click", () => openBulk("good"));
+  $("#btn-bulk-last").addEventListener("click", () => openBulk("last"));
+  $("#bk-ack").addEventListener("change", (e) => { $("#bk-go").disabled = !e.target.checked; });
   $("#bk-cancel").addEventListener("click", () => $("#bulk-dialog").close());
   $("#bulk-dialog").addEventListener("click", (e) => { if (e.target.id === "bulk-dialog") $("#bulk-dialog").close(); });
   $("#bk-go").addEventListener("click", async () => {
@@ -1076,6 +1103,7 @@
     try {
       const r = await api("/api/health/fix", {
         titles: rows.map((x) => ({ library: x.library, rating_key: x.rating_key })),
+        mode: bulkMode, acknowledge_last_versions: bulkMode === "last" && $("#bk-ack").checked,
         confirmed: true, dry_run: state.practice,
         redownload: !$("#bk-redownload-row").hidden && $("#bk-redownload").checked,
       });
@@ -1097,7 +1125,7 @@
   function followBulk(jobId, total, dryRun) {
     health.following = jobId;
     $("#health-bulk").hidden = false;
-    $("#btn-bulk").hidden = true;
+    $("#btn-bulk").hidden = $("#btn-bulk-last").hidden = $("#bulk-row").hidden = true;
     $("#btn-scan").disabled = true;
     $("#btn-bulk-stop").hidden = false;
     $("#btn-bulk-stop").disabled = false;
@@ -1114,7 +1142,9 @@
         : ev.phase === "working" ? bulkView.title : (ev.done >= ev.total ? "All titles done" : "");
       const bits = [`${plural(ev.removed, "file")} ${dryRun ? "would be removed" : "removed"}`];
       if (ev.skipped) bits.push(`${ev.skipped} left alone after re-checking`);
-      if (ev.left_only_copy) bits.push(`${plural(ev.left_only_copy, "only copy", "only copies")} left for you`);
+      if (ev.left_other) bits.push(ev.mode === "last"
+        ? `${plural(ev.left_other, "file")} with a good copy left for ⚠️`
+        : `${plural(ev.left_other, "only copy", "only copies")} left for ☠️`);
       if (ev.errors) bits.push(`${plural(ev.errors, "error")}`);
       if (ev.timed_out && ev.timed_out.length) bits.push(`${plural(ev.timed_out.length, "title")} skipped, Plex didn't answer`);
       $("#bulk-stats").textContent = bits.join(" · ");

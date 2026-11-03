@@ -30,10 +30,12 @@ export. It is read-only, runs on the server (you can leave the screen), and can 
 uses the same disk + InfiniDysk check as a single title, so Plex is never asked to check files.
 Tap a row to open that title and fix it as usual; after a real (not practice) removal the title is
 re-checked and drops off the list once nothing is missing (or its counts update if some files are
-left), so you can work down the list. **Fix N titles with a good copy** (above the list, follows the
+left), so you can work down the list. **⚠️ Fix N titles with Good Copy** (above the list, follows the
 library filter) asks once, then works through those titles in the background, one at a time, with a
 progress bar and a Stop button: each title is re-checked and only missing files whose episode or
 movie still has a good copy are removed, so nothing leaves Plex; only-copy episodes are left for you.
+**☠️ Fix N titles with Last Copy** is its counterpart: it removes only the missing files that
+are a movie's or episode's last copy (so they leave Plex), and needs an extra "I understand" tick.
 Practice mode is respected, and Radarr/Sonarr (if switched on in the prompt) is asked once at the
 end. If Plex is slow to check a title's files just before removal (it reads every file, good copies
 included, through the storage mount), the waiting step shows a running timer; after

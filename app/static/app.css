@@ -392,7 +392,11 @@ a:hover { color: var(--accent-hi); }
 .hrow .ep__chev { transform: rotate(-90deg); }
 
 /* Health bulk fix */
-#btn-bulk { margin: 12px 0 4px; }
+.bulk-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 12px 0 4px; }
+.bulk-row[hidden] { display: none; }
+.bulk-row .btn { min-width: 0; white-space: normal; line-height: 1.25; }
+.bulk-row--one { grid-template-columns: 1fr; }
+@media (max-width: 360px) { .bulk-row { grid-template-columns: 1fr; } }
 #health-bulk { margin-bottom: 16px; display: flex; flex-direction: column; gap: 10px; }
 #health-bulk[hidden] { display: none; }
 #bulk-stats { margin: 0; }
