@@ -669,6 +669,7 @@
     $("#btn-stop").hidden = false;
     $("#btn-stop").disabled = false;
     $("#btn-prog-back").hidden = true;
+    $("#btn-prog-next").hidden = true;
     renderProgress();
   }
 
@@ -762,6 +763,7 @@
         if (state.progress) {
           state.progress.done = true;
           $("#btn-stop").hidden = true;
+          $("#btn-prog-next").hidden = false;
           const back = $("#btn-prog-back");
           back.hidden = !state.progress.labels.itemKey;
           back.textContent = `Back to ${state.progress.labels.title || "item"}`;
@@ -797,6 +799,18 @@
   $("#btn-stop").addEventListener("click", async () => {
     $("#btn-stop").disabled = true;
     try { await api("/api/cancel", {}); toast("Stopping after the current file."); } catch (e) { toast(e.message, true); }
+  });
+  // Straight back to the library with an empty, focused search box, ready for the next title.
+  // Done synchronously inside the tap so iOS will open the keyboard.
+  $("#btn-prog-next").addEventListener("click", () => {
+    searchBox.value = "";
+    onSearch(true);
+    state.item = null;
+    state.itemKey = null;
+    show("library");
+    if (!state.lib[state.type]) loadLibrary();
+    history.pushState(null, "", "#library");
+    searchBox.focus();
   });
   $("#btn-prog-back").addEventListener("click", () => {
     const key = state.progress?.labels.itemKey;
