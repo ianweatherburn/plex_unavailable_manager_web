@@ -36,7 +36,7 @@ from core.safety.classification import VersionClass
 from core.safety.executor import BatchRequest, Executor, Selection
 from core.safety.fs_guard import FsGuard, PathMapper
 from core.safety.inspector import check_item, merge_checks
-from core.safety.scanner import ScanCancelled, rescan_title, scan_section
+from core.safety.scanner import ScanCancelled, rescan_title, row_after_removal, scan_section
 from core.safety.plex_guard import PlexClient
 from core.safety.target_index import (InfiniDyskDbIndex, ScandirIndex, TargetIndexError,
                                       WebDavIndex)
@@ -356,7 +356,7 @@ class JobManager:
                 return False, f"library folder {root} is not readable ({e.strerror or e})"
         if isinstance(index, InfiniDyskDbIndex):
             try:
-                index.load()
+                index.ensure_trustworthy()      # schema + plausible size; no full read
             except TargetIndexError as e:
                 return False, str(e)
         return True, ""
@@ -427,10 +427,7 @@ class JobManager:
             return {"ok": False, "error": f"Check 1 to {self.MAX_CHECK_ITEMS} items at a time."}
 
         def _run():
-            index = self.target_index()
-            if isinstance(index, InfiniDyskDbIndex):
-                index.load()  # one query, shared by every item in this check
-            guard = self.fs_guard(index)
+            guard = self.fs_guard(self.target_index())   # direct InfiniDysk lookups per file
             return merge_checks([check_item(self.guarded_plex(), guard, k) for k in keys])
 
         try:
@@ -505,10 +502,14 @@ class JobManager:
             "resolved": (result.get("summary") or {}).get("resolved", 0),
         }
 
-    async def _refresh_scan(self, job: "Job", removed: list) -> List[dict]:
+    async def _refresh_scan(self, job: "Job", removed: list, guard: Optional[FsGuard] = None,
+                            known: Optional[Dict[tuple, Optional[dict]]] = None) -> List[dict]:
         """After a live removal, re-check the affected titles that are on the saved Health list and
         drop the ones that are now clean (or update their counts). Same read-only check as the scan.
-        Never adds rows: titles not on the list are left alone. Failures keep the old row."""
+        Never adds rows: titles not on the list are left alone. Failures keep the old row.
+        known: rows already worked out by the caller ({(library, rating_key): row or None}), so no
+        further Plex/disk reads are needed for those titles (bulk runs)."""
+        known = known or {}
         latest = self.latest_scan()
         if not latest or not latest.get("rows"):
             return []
@@ -523,14 +524,15 @@ class JobManager:
             return []
 
         def _run():
-            index = self.target_index()
-            if isinstance(index, InfiniDyskDbIndex):
-                index.load()
-            guard = self.fs_guard(index)
+            g = guard or self.fs_guard(self.target_index())
             out = []
             for r in hits:
+                key = (r["library"], int(r["rating_key"]))
+                if key in known:
+                    out.append((r, known[key], None))
+                    continue
                 try:
-                    out.append((r, rescan_title(self.guarded_plex(), guard, r), None))
+                    out.append((r, rescan_title(self.guarded_plex(), g, r), None))
                 except Exception as e:
                     out.append((r, r, str(e)))
             return out
@@ -786,6 +788,10 @@ class JobManager:
         all_removed, last_batch, stop_reason = [], None, None
         what = "where a good copy remains" if mode == "good" else "with LAST copies (they leave Plex)"
         job.log(f"[BULK] {'PRACTICE (dry run)' if dry_run else 'LIVE'}: fixing {total} title(s) {what}.")
+        # One InfiniDysk handle for the whole run: direct per-file lookups, nothing read in bulk. Each
+        # link still gets a fresh lookup (confirm_absent) immediately before it is removed.
+        index = self.target_index()
+        guard = self.fs_guard(index)
         try:
             for i, row in enumerate(rows):
                 if job.cancelled:
@@ -795,16 +801,15 @@ class JobManager:
                 job._record("bulk_progress", {**tally, "index": i, "title": row["title"],
                                               "library": row["library"], "phase": "working"})
 
+                check_box = {}
+
                 def _one(rk=int(row["rating_key"])):
-                    index = self.target_index()
-                    if isinstance(index, InfiniDyskDbIndex):
-                        index.load()
-                    guard = self.fs_guard(index)
                     check = check_item(self.guarded_plex(), guard, rk)
+                    check_box["check"] = check
                     picked, left = self._bulk_selections(check, mode)
                     if not picked:
                         return None, left
-                    ex = Executor(self.guarded_plex(), self.fs_guard(index), self.audit, dry_run=dry_run,
+                    ex = Executor(self.guarded_plex(), guard, self.audit, dry_run=dry_run,
                                   storage_ok=lambda: self.storage_ok(index),
                                   on_event=lambda ev: job._record("bulk_step", {"state": ev.get("state"), "text": ev.get("text")}),
                                   cancelled=lambda: job.cancelled,
@@ -842,7 +847,11 @@ class JobManager:
                     deleted = [o for o in result.outcomes if o.status == "deleted"]
                     all_removed.extend(deleted)
                     if deleted and not dry_run:
-                        updates = await self._refresh_scan(job, deleted)
+                        job._record("bulk_step", {"state": "active", "text": "Updating the Health list"})
+                        gone = {(o.selection.rating_key, o.selection.media_id) for o in deleted}
+                        new_row = row_after_removal(check_box["check"], row, gone)
+                        updates = await self._refresh_scan(
+                            job, deleted, guard=guard, known={(row["library"], int(row["rating_key"])): new_row})
                         tally["fixed_titles"] += sum(1 for u in updates if not u["remaining"])
                     if result.aborted or any(o.status == "error" for o in result.outcomes):
                         stop_reason = result.abort_reason or f"{where}: a removal failed, stopped to be safe."

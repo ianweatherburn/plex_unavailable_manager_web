@@ -65,6 +65,16 @@ class InfiniDyskDbIndex:
     Anything else under the mount, a malformed .ids path, or a path outside the mount raises
     TargetIndexError, which classifies the link as UNVERIFIABLE (blocked).
 
+    Two ways to answer "does this target exist?":
+      * direct lookups (default): one indexed query per file. Used for single titles and bulk fixes,
+        where only a handful of files are involved. A miss on the fast case-variant lookup is
+        re-checked case-insensitively before "absent" is believed.
+      * load(): read every row once into memory. Used by the library-wide Health scan, which looks up
+        thousands of files. Also switched on automatically if the Id/Path columns have no index and
+        many lookups are made.
+    Before the first answer the DB is checked for the expected schema and a plausible size
+    (min_expected rows); an empty or wrong DB raises instead of reporting everything as absent.
+
     Safety: no `Type` filter is applied. A link must never be called dangling because its target is a
     row of an unexpected type; a false "exists" only blocks a delete, a false "absent" would remove a
     valid link.
@@ -79,6 +89,12 @@ class InfiniDyskDbIndex:
         self.min_expected = min_expected
         self._ids: frozenset[str] | None = None
         self._paths: frozenset[str] | None = None
+        self._trusted = False
+        self._indexed: dict[str, bool] | None = None   # column -> has an index (or is the PK)
+        self._lookups = 0
+        self._mixed_case_ids = True    # until checked: misses are re-checked case-insensitively
+
+    AUTO_LOAD_AFTER = 60   # unindexed DB: after this many single lookups, a full load is cheaper
 
     def _connect(self) -> sqlite3.Connection:
         if not os.path.isfile(self.db_path):
@@ -91,10 +107,58 @@ class InfiniDyskDbIndex:
 
     def check_schema(self) -> None:
         with self._connect() as conn:
-            cols = {r[1] for r in conn.execute("PRAGMA table_info(DavItems)")}
-        missing = {"Id", "Path"} - cols
-        if missing:
-            raise TargetIndexError(f"InfiniDysk schema changed: DavItems lacks {sorted(missing)}")
+            info = list(conn.execute("PRAGMA table_info(DavItems)"))
+            cols = {r[1] for r in info}
+            missing = {"Id", "Path"} - cols
+            if missing:
+                raise TargetIndexError(f"InfiniDysk schema changed: DavItems lacks {sorted(missing)}")
+            indexed = {r[1] for r in info if r[5] == 1}          # single-column primary key
+            for idx in conn.execute("PRAGMA index_list(DavItems)"):
+                first = list(conn.execute(f"PRAGMA index_info('{idx[1]}')"))
+                if first:
+                    indexed.add(sorted(first)[0][2])               # leading column of the index
+            self._indexed = {"Id": "Id" in indexed, "Path": "Path" in indexed}
+
+    def ensure_trustworthy(self) -> None:
+        """Schema as expected and at least min_expected rows (counted cheaply, capped). Raises
+        TargetIndexError otherwise, so an empty or unrelated DB can never make links look dangling."""
+        self.check_schema()
+        with self._connect() as conn:
+            try:
+                n = conn.execute("SELECT COUNT(*) FROM (SELECT 1 FROM DavItems LIMIT ?)",
+                                 (max(self.min_expected, 1),)).fetchone()[0]
+            except sqlite3.Error as e:
+                raise TargetIndexError(f"InfiniDysk query failed: {e}") from e
+        if n < self.min_expected:
+            raise TargetIndexError(
+                f"InfiniDysk DB returned {n} items (< {self.min_expected}); refusing to trust it")
+        if self._indexed and self._indexed["Id"] and self._mixed_case_ids:
+            # Ids are GUIDs stored all upper or all lower case. If no row has mixed casing, the
+            # indexed IN (lower, upper) probe is complete and a miss needs no slow re-check.
+            with self._connect() as conn:
+                self._mixed_case_ids = conn.execute(
+                    "SELECT 1 FROM DavItems WHERE Id <> upper(Id) AND Id <> lower(Id) LIMIT 1").fetchone() is not None
+        self._trusted = True
+
+    def _query(self, kind: str, key: str) -> bool:
+        """Fresh lookup of one target. Fast indexed probe first; a miss is confirmed case-insensitively."""
+        if not self._trusted:
+            self.ensure_trustworthy()
+        assert self._indexed is not None
+        col = "Id" if kind == "id" else "Path"
+        with self._connect() as conn:
+            try:
+                if kind == "id":
+                    if self._indexed["Id"]:
+                        if conn.execute("SELECT 1 FROM DavItems WHERE Id IN (?, ?) LIMIT 1",
+                                        (key, key.upper())).fetchone():
+                            return True
+                        if not self._mixed_case_ids:
+                            return False
+                    return conn.execute("SELECT 1 FROM DavItems WHERE lower(Id) = ? LIMIT 1", (key,)).fetchone() is not None
+                return conn.execute(f"SELECT 1 FROM DavItems WHERE {col} = ? LIMIT 1", (key,)).fetchone() is not None
+            except sqlite3.Error as e:
+                raise TargetIndexError(f"InfiniDysk query failed: {e}") from e
 
     def parse(self, target: str) -> tuple[str, str]:
         """Return ("id", guid) or ("path", virtual_path). Raises TargetIndexError for anything else."""
@@ -114,6 +178,7 @@ class InfiniDyskDbIndex:
 
     def load(self) -> int:
         self.check_schema()
+        self._trusted = False
         with self._connect() as conn:
             try:
                 rows = conn.execute("SELECT lower(Id), Path FROM DavItems").fetchall()
@@ -124,25 +189,32 @@ class InfiniDyskDbIndex:
                 f"InfiniDysk DB returned {len(rows)} items (< {self.min_expected}); refusing to trust it")
         self._ids = frozenset(r[0] for r in rows if r[0])
         self._paths = frozenset(r[1] for r in rows if r[1])
+        self._trusted = True
         return len(rows)
+
+    @property
+    def loaded(self) -> bool:
+        return self._ids is not None
 
     def exists(self, target: str) -> bool:
         kind, key = self.parse(target)
         if self._ids is None:
-            self.load()
+            if not self._trusted:
+                self.ensure_trustworthy()
+            assert self._indexed is not None
+            slow = not self._indexed["Id" if kind == "id" else "Path"]
+            self._lookups += 1
+            if slow and self._lookups > self.AUTO_LOAD_AFTER:
+                self.load()
+            else:
+                return self._query(kind, key)
         assert self._ids is not None and self._paths is not None
         return key in (self._ids if kind == "id" else self._paths)
 
     def confirm_absent(self, target: str) -> bool:
+        """Always a fresh query, never the loaded copy: used right before a link is removed."""
         kind, key = self.parse(target)
-        sql = ("SELECT 1 FROM DavItems WHERE lower(Id) = ? LIMIT 1" if kind == "id"
-               else "SELECT 1 FROM DavItems WHERE Path = ? LIMIT 1")
-        with self._connect() as conn:
-            try:
-                row = conn.execute(sql, (key,)).fetchone()
-            except sqlite3.Error as e:
-                raise TargetIndexError(f"InfiniDysk query failed: {e}") from e
-        return row is None
+        return not self._query(kind, key)
 
 
 def _propfind_only(request: httpx.Request) -> None:

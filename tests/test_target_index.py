@@ -128,3 +128,46 @@ def test_webdav_client_cannot_delete():
     for method in ("DELETE", "PUT", "MOVE", "GET"):
         with pytest.raises(TargetIndexError):
             idx.client.request(method, "http://dav:8080/content/x.mkv")
+
+
+def _pk_db(tmp_path, rows, filler=200):
+    db = tmp_path / "pk.sqlite"
+    with sqlite3.connect(db) as c:
+        c.execute("CREATE TABLE DavItems (Id TEXT PRIMARY KEY, Path TEXT, Name TEXT, Type INTEGER)")
+        c.execute("CREATE INDEX IX_Path ON DavItems(Path)")
+        c.executemany("INSERT INTO DavItems VALUES (?,?,?,?)", rows)
+        c.executemany("INSERT INTO DavItems VALUES (?,?,?,?)",
+                      [(f"F{i:035d}", f"/content/x/{i}", str(i), 1) for i in range(filler)])
+    return db
+
+
+def test_db_index_direct_lookups_without_full_load(tmp_path, monkeypatch):
+    mixed = "Cccccccc-2222-2222-2222-222222222222"          # odd casing: must still be found
+    db = _pk_db(tmp_path, [(GUID.upper(), "/content/shows/a.mkv", "a", 2), (mixed, "/content/b.mkv", "b", 2)])
+    idx = InfiniDyskDbIndex(str(db), M, min_expected=100)
+    monkeypatch.setattr(idx, "load", lambda: (_ for _ in ()).throw(AssertionError("full load")))
+    for _ in range(100):                                    # indexed: never falls back to a full load
+        assert idx.exists(ids_target(GUID))
+    assert idx.exists(ids_target(mixed.lower()))
+    assert idx.exists(f"{M}/content/shows/a.mkv")
+    assert not idx.exists(ids_target("dddddddd-3333-3333-3333-333333333333"))
+    assert idx.confirm_absent(ids_target("dddddddd-3333-3333-3333-333333333333"))
+    assert not idx.confirm_absent(ids_target(mixed.lower()))
+    assert not idx.loaded
+
+
+def test_db_index_direct_lookup_refuses_tiny_db(tmp_path):
+    db = _pk_db(tmp_path, [(GUID.upper(), "/content/shows/a.mkv", "a", 2)], filler=3)
+    idx = InfiniDyskDbIndex(str(db), M, min_expected=100)
+    with pytest.raises(TargetIndexError):
+        idx.exists(ids_target("dddddddd-3333-3333-3333-333333333333"))
+    with pytest.raises(TargetIndexError):
+        idx.confirm_absent(ids_target(GUID))
+
+
+def test_db_index_unindexed_switches_to_full_load(tmp_path):
+    db = make_db(tmp_path, [(GUID.upper(), "/content/shows/a.mkv", "a", 2)], filler=5)
+    idx = InfiniDyskDbIndex(str(db), M, min_expected=1)
+    for _ in range(idx.AUTO_LOAD_AFTER + 2):
+        assert idx.exists(ids_target(GUID))
+    assert idx.loaded

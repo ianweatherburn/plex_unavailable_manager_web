@@ -153,3 +153,30 @@ def rescan_title(plex: PlexClient, fs: FsGuard, row: dict) -> dict | None:
             tally.record_raw({**raw, "grandparentRatingKey": raw.get("grandparentRatingKey") or rk}, tops)
     rows = tally.finish()
     return rows[0] if rows else None
+
+
+def row_after_removal(check: dict, old_row: dict, removed: set) -> dict | None:
+    """The Health row for a title, worked out from the check taken just before a removal minus the
+    versions that were removed (removed = {(rating_key, media_id)}). Same counting as the scan, with
+    no further Plex or disk reads. Returns None when nothing missing is left."""
+    row = {k: old_row.get(k) for k in ("library", "type", "rating_key", "title", "year", "thumb")}
+    row.update(missing_files=0, episodes=[], with_good_copy=0, only_copy=0)
+    for season in check.get("seasons", []):
+        for ep in season["episodes"]:
+            left = [v for v in ep["versions"] if (int(v["rating_key"]), int(v["media_id"])) not in removed]
+            missing = sum(1 for v in left if v["deletable"])
+            if not missing:
+                continue
+            good = any(v["class"] == VersionClass.AVAILABLE.value for v in left)
+            row["missing_files"] += missing
+            row["with_good_copy" if good else "only_copy"] += 1
+            if old_row.get("type") != "movie":
+                code = (f"S{int(ep['season']):02d}E{int(ep['index']):02d}"
+                        if ep.get("season") is not None and ep.get("index") is not None else ep.get("title") or "")
+                row["episodes"].append({"code": code, "good_copy": good})
+    if not row["missing_files"]:
+        return None
+    row["episodes"].sort(key=lambda e: e["code"])
+    row["seasons"] = sorted({int(e["code"][1:3]) for e in row["episodes"]
+                             if e["code"][:1] == "S" and e["code"][1:3].isdigit()})
+    return row

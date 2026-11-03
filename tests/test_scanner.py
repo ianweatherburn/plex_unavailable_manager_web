@@ -106,3 +106,16 @@ def test_rescan_title_other_errors_raise(fake_plex, plex_client, lib, monkeypatc
     monkeypatch.setattr(plex_client, "_get", boom)
     with pytest.raises(httpx.HTTPStatusError):
         rescan_title(plex_client, lib.guard(), row)
+
+
+def test_row_after_removal_matches_a_rescan(fake_plex, plex_client, lib):
+    from core.safety.inspector import check_item
+    from core.safety.scanner import rescan_title, row_after_removal
+    _library(fake_plex, lib)
+    row = _row(plex_client, lib, 1, "Shows", "show")
+    check = check_item(plex_client, lib.guard(), 100)
+    assert row_after_removal(check, row, set()) == row                         # nothing removed: unchanged
+    partial = row_after_removal(check, row, {(101, 12)})
+    _drop(fake_plex, 101, 12)
+    assert partial == rescan_title(plex_client, lib.guard(), row)              # same as asking again
+    assert row_after_removal(check, row, {(101, 12), (102, 21)}) is None
