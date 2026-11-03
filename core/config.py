@@ -90,20 +90,27 @@ class Config:
         # 30s; a single slow request (e.g. a metadata reload) can exceed that.
         self._plex_timeout = _get_int("PLEX_TIMEOUT", 120)
 
-        # Scanning strategy
-        # Prefer a fast LOCAL filesystem check (does the symlink resolve?) over
-        # Plex's slow server-side checkFiles=True. For symlink-to-WebDAV setups,
-        # checkFiles forces Plex to stat every target through the remote mount,
-        # which is slow and times out. A dangling symlink is detectable locally
-        # and instantly. If the local check errors/times out for an item, we fall
-        # back to Plex's availability flags for that item.
-        self._scan_use_local_filecheck = _get_bool("SCAN_USE_LOCAL_FILECHECK", True)
-        # Per-file bound (seconds) for the local check, so a healthy-but-slow
-        # file on the mount can't stall the whole scan.
-        self._scan_filecheck_timeout = _get_int("SCAN_FILECHECK_TIMEOUT", 5)
-        # Also treat zero-byte files as broken (off by default: dangling/missing
-        # target only, and getsize on a present file may touch the remote).
-        self._scan_check_zero_byte = _get_bool("SCAN_CHECK_ZERO_BYTE", False)
+        # Safety core: where the Plex library symlinks live, and how link targets are verified.
+        # Comma-separated library roots as seen inside the container. Only symlinks under these
+        # roots can ever be removed.
+        self._library_roots = _get_list("LIBRARY_ROOTS", ["/mnt/plex"])
+        # Optional "plexPrefix=containerPrefix" pairs when Plex reports different paths than the
+        # container sees. Empty = identical paths (recommended).
+        self._path_map = os.environ.get("PATH_MAP", "")
+        # Where symlink targets point (the rclone/WebDAV mount on the host). Protected: nothing under
+        # it is ever written, and library roots overlapping it are refused at startup.
+        self._target_mount_prefix = os.environ.get("TARGET_MOUNT_PREFIX", "/mnt/remote/nzbdav")
+        # How "does the target exist?" is answered: infinidysk_db (default, one read-only query),
+        # webdav (PROPFIND per folder, straight to InfiniDysk) or scandir (one listing per folder
+        # through the FUSE mount; needs the mount inside the container).
+        self._target_source = os.environ.get("TARGET_SOURCE", "infinidysk_db").strip().lower()
+        self._infinidysk_db = os.environ.get("INFINIDYSK_DB", "/infinidysk")
+        self._infinidysk_min_items = _get_int("INFINIDYSK_MIN_ITEMS", 100)
+        self._infinidysk_webdav_url = os.environ.get("INFINIDYSK_WEBDAV_URL", "")
+        self._infinidysk_webdav_user = os.environ.get("INFINIDYSK_WEBDAV_USER", "")
+        self._infinidysk_webdav_password = os.environ.get("INFINIDYSK_WEBDAV_PASSWORD", "")
+        # Append-only audit log (SQLite). Mount /config to keep it across rebuilds.
+        self._audit_db = os.environ.get("AUDIT_DB", "/config/audit.db")
 
         # Behaviour
         self._default_dry_run = _get_bool("DEFAULT_DRY_RUN", True)
@@ -168,7 +175,7 @@ class Config:
         self._session_secret = os.environ.get(
             "SESSION_SECRET", ""
         ) or os.urandom(32).hex()
-        self._port = _get_int("PORT", 8080)
+        self._port = _get_int("PORT", 33400)
 
         # Pushover (optional notifications)
         self._pushover_user_key = os.environ.get("PUSHOVER_USER_KEY", "")
@@ -182,6 +189,58 @@ class Config:
         # Remember if the supplied value was invalid, so startup can warn.
         self._log_level_invalid = bool(raw_level) and raw_level not in valid_levels
 
+    # ── Safety core ──────────────────────────────────────────────────
+    @property
+    def library_roots(self) -> List[str]:
+        return self._library_roots
+
+    @property
+    def path_pairs(self) -> List[tuple]:
+        pairs = []
+        for chunk in self._path_map.split(","):
+            if "=" in chunk:
+                src, dst = chunk.split("=", 1)
+                pairs.append((src.strip(), dst.strip()))
+        return pairs
+
+    @property
+    def target_mount_prefix(self) -> str:
+        return self._target_mount_prefix
+
+    @property
+    def target_source(self) -> str:
+        return self._target_source
+
+    @property
+    def infinidysk_db(self) -> str:
+        return self._infinidysk_db
+
+    @property
+    def infinidysk_min_items(self) -> int:
+        return self._infinidysk_min_items
+
+    @property
+    def infinidysk_webdav_url(self) -> str:
+        return self._infinidysk_webdav_url
+
+    @property
+    def infinidysk_webdav_auth(self):
+        if self._infinidysk_webdav_user:
+            return (self._infinidysk_webdav_user, self._infinidysk_webdav_password)
+        return None
+
+    @property
+    def protected_paths(self) -> List[str]:
+        paths = [self._target_mount_prefix]
+        if self._infinidysk_db:
+            db = self._infinidysk_db.rstrip("/")
+            paths.append(db if not db.endswith(".sqlite") else os.path.dirname(db))
+        return [p for p in paths if p]
+
+    @property
+    def audit_db(self) -> str:
+        return self._audit_db
+
     # ── Plex ──────────────────────────────────────────────────────────
     @property
     def plex_url(self) -> str:
@@ -194,18 +253,6 @@ class Config:
     @property
     def plex_timeout(self) -> int:
         return self._plex_timeout
-
-    @property
-    def scan_use_local_filecheck(self) -> bool:
-        return self._scan_use_local_filecheck
-
-    @property
-    def scan_filecheck_timeout(self) -> int:
-        return self._scan_filecheck_timeout
-
-    @property
-    def scan_check_zero_byte(self) -> bool:
-        return self._scan_check_zero_byte
 
     # ── Behaviour ─────────────────────────────────────────────────────
     @property
@@ -321,6 +368,10 @@ class Config:
             errors.append("PLEX_URL is not set.")
         if not self._app_password:
             errors.append("APP_PASSWORD is not set (the web UI would be unprotected).")
+        if self._target_source not in ("infinidysk_db", "webdav", "scandir"):
+            errors.append("TARGET_SOURCE must be infinidysk_db, webdav or scandir.")
+        if self._target_source == "webdav" and not self._infinidysk_webdav_url:
+            errors.append("TARGET_SOURCE=webdav needs INFINIDYSK_WEBDAV_URL.")
         return errors
 
     # ── Startup summary ───────────────────────────────────────────────
@@ -347,16 +398,18 @@ class Config:
         L.append(f"  PLEX_TOKEN                     = {self._secret_state(self._plex_token)}")
         L.append(f"  PLEX_TIMEOUT                   = {self._plex_timeout}")
 
-        L.append("Scanning strategy:")
-        L.append(f"  SCAN_USE_LOCAL_FILECHECK       = {self._scan_use_local_filecheck}")
-        L.append(f"  SCAN_FILECHECK_TIMEOUT         = {self._scan_filecheck_timeout}")
-        L.append(f"  SCAN_CHECK_ZERO_BYTE           = {self._scan_check_zero_byte}")
+        L.append("Safety core:")
+        L.append(f"  LIBRARY_ROOTS                  = {', '.join(self._library_roots)}")
+        L.append(f"  PATH_MAP                       = {self._path_map or '(identity)'}")
+        L.append(f"  TARGET_MOUNT_PREFIX (protected)= {self._target_mount_prefix}")
+        L.append(f"  TARGET_SOURCE                  = {self._target_source}")
+        L.append(f"  INFINIDYSK_DB (read-only)      = {self._infinidysk_db}")
+        L.append(f"  INFINIDYSK_WEBDAV_URL          = {self._infinidysk_webdav_url or '(unset)'}")
+        L.append(f"  AUDIT_DB                       = {self._audit_db}")
 
         L.append("Behaviour:")
         L.append(f"  DEFAULT_DRY_RUN                = {self._default_dry_run}")
         L.append(f"  DEFAULT_TYPE                   = {self._default_type}")
-        L.append(f"  UPDATE_LIBRARY_BEFORE_SCANNING = {self._update_library_before_scanning}")
-        L.append(f"  PLEX_SCAN_TIMEOUT              = {self._plex_scan_timeout}")
         L.append(f"  REFRESH_ARR_AFTER_PURGE        = {self._refresh_arr_after_purge}")
         L.append(f"  SEARCH_AFTER_PURGE_MODE        = {self._search_after_purge_mode}")
         L.append(f"  SEARCH_RATE_LIMIT_SECONDS      = {self._search_rate_limit_seconds}")
@@ -396,11 +449,7 @@ class Config:
 
         # Volume mapping is used by docker-compose, not read by the app, but it's
         # useful context and non-secret.
-        media_host = os.environ.get("MEDIA_HOST_PATH", "(unset)")
-        media_container = os.environ.get("MEDIA_CONTAINER_PATH", "(unset)")
-        L.append("Media volume (from compose env):")
-        L.append(f"  MEDIA_HOST_PATH               = {media_host}")
-        L.append(f"  MEDIA_CONTAINER_PATH          = {media_container}")
+        L.append("Container user (from compose env):")
         L.append(f"  PUID                          = {os.environ.get('PUID', '(unset)')}")
         L.append(f"  PGID                          = {os.environ.get('PGID', '(unset)')}")
 

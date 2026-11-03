@@ -1,19 +1,19 @@
-"""Job manager: the bridge between the carried-over core logic and the web layer.
+"""Job manager: the bridge between the core logic and the web layer.
 
-The original TUI kept all state in the ``App`` instance and pushed progress to a
-Textual ``Log`` widget via ``log_callback``. Here, the same orchestration logic
-lives in ``JobManager``; progress is recorded on each ``Job`` (with replayable
-history) and fanned out to any SSE subscribers. Jobs never depend on a browser
-being connected.
+Version 3 retrofits the safety core (core/safety):
 
-Design notes
-------------
-* Single worker process, single user. State is held in memory, mirroring the
-  TUI. No database, no Celery/Redis. This matches the original tool's scope.
-* One operation (scan or purge) runs at a time. ``start_job`` refuses to start a
-  second while one is running, exactly like the TUI's ``operation_in_progress``.
-* ``dry_run`` is resolved per-purge from the request, defaulting to the config
-  value, so the UI's dry-run toggle is authoritative.
+* **Check** (on request, per movie or show): one Plex request for the item and one for all its
+  episodes (no ``checkFiles``), local ``lstat``/``readlink`` on the library symlinks, and an
+  in-memory lookup of each link target in InfiniDysk's database (read-only). Nothing is stat-ed
+  through the WebDAV/FUSE mount, which is what made the v2 scan slow.
+* **Remove** (a job, streamed over SSE): the safety executor re-verifies each selected version
+  with a fresh Plex ``checkFiles`` read plus the disk check, removes only the dangling symlink
+  inside the library roots, then deletes only that Plex media version. Every step is written to
+  the append-only audit log. Nothing under the InfiniDysk mount or appdata is ever written.
+* **Radarr/Sonarr** follow-up (rescan, monitor, search) is carried over unchanged from v2 and runs
+  after the removals; a failure there never undoes a removal.
+
+Single worker process, single user, one operation at a time (as in the TUI).
 """
 
 import os
@@ -26,10 +26,16 @@ from collections import deque
 from typing import Dict, List, Optional, Any
 
 from core.config import Config
-from core.plex_handler import PlexHandler
+from core.plex_handler import PlexHandler, PLEX_PRODUCT, _stable_client_id
 from core.arr_handler import ArrHandler
 from core.pushover import PushoverClient
-from models.types import ScanTarget
+from core.safety.audit import AuditEntry, AuditLog
+from core.safety.executor import BatchRequest, Executor, Selection
+from core.safety.fs_guard import FsGuard, PathMapper
+from core.safety.inspector import check_item
+from core.safety.plex_guard import PlexClient
+from core.safety.target_index import (InfiniDyskDbIndex, ScandirIndex, TargetIndexError,
+                                      WebDavIndex)
 from app.version import __version__
 
 logger = logging.getLogger("pum.jobs")
@@ -49,7 +55,7 @@ logger = logging.getLogger("pum.jobs")
 #             [CANCELLED])
 _DEBUG_TAGS = (
     "[SCAN]", "[ARR]", "[ARR-LOOKUP]", "[ARR-MONITOR]", "[ARR-SEARCH]",
-    "[LIBRARY]", "[UPDATE]", "[WAIT]", "[DRY-RUN", "[DELETING", "[INFO",
+    "[LIBRARY]", "[UPDATE]", "[WAIT]", "[DRY-RUN", "[REMOVE", "[INFO",
     "[PUSHOVER]", "[OK]",
 )
 
@@ -178,7 +184,7 @@ class Job:
 
 
 class JobManager:
-    """Owns the Plex connection, the library cache, and operation orchestration."""
+    """Owns the Plex connection, the library cache, the safety core and operation orchestration."""
 
     def __init__(self, config: Config):
         self.config = config
@@ -193,26 +199,32 @@ class JobManager:
         self.connection_error: Optional[str] = None
 
         # Library cache: {"movie": [items...], "show": [items...]}
-        # Each item: {id, title, year, library_name, display_string, plex_obj, section}
         self._library_cache: Dict[str, List[dict]] = {"movie": [], "show": []}
-        self._sections_cache: Dict[str, list] = {"movie": [], "show": []}
 
-        # Broken-item working set, keyed by part_id (string), mirrors the TUI.
-        self.broken_items_cache: Dict[str, dict] = {}
-        # Most recent scan's broken file list, for the UI to render.
-        self.last_broken_files: List[dict] = []
-
-        # ARR purge tracking
+        # ARR purge tracking (shape used by the carried-over v2 ARR flow)
         self.purged_items: Dict[str, list] = {}
-        # Rescan command ids captured during the post-purge refresh, keyed by
-        # "<arr_instance>:<item_id>", so the search step can wait for the
-        # matching rescan to complete before searching that item.
         self._rescan_commands: Dict[str, int] = {}
+
+        # Safety core. Constructing the guard validates the configuration: library roots that
+        # overlap the InfiniDysk mount or appdata raise UnsafeConfiguration and the app refuses to
+        # start removing anything.
+        self.safety_error: Optional[str] = None
+        self.mapper = PathMapper(config.path_pairs)
+        try:
+            os.makedirs(os.path.dirname(config.audit_db) or ".", exist_ok=True)
+            self.audit = AuditLog(config.audit_db)
+        except Exception as e:  # pragma: no cover - environment specific
+            self.audit = None
+            self.safety_error = f"Audit log unavailable at {config.audit_db}: {e}"
+        try:
+            FsGuard(config.library_roots, self.mapper, _NullIndex(), forbidden=config.protected_paths)
+        except Exception as e:
+            self.safety_error = str(e)
+        self._guarded: Optional[PlexClient] = None
 
         # Concurrency guard
         self._active_job: Optional[Job] = None
         self._jobs: Dict[str, Job] = {}
-        self._lock = asyncio.Lock()
 
     # ── Connection ────────────────────────────────────────────────────
 
@@ -226,9 +238,7 @@ class JobManager:
                 self.config.plex_url,
                 self.config.plex_token,
                 self.config.plex_timeout,
-                self.config.scan_use_local_filecheck,
-                self.config.scan_filecheck_timeout,
-                self.config.scan_check_zero_byte,
+                True, 5, False,  # v2 scan options; unused since v3 (checks go through core/safety)
                 __version__,
                 self.config.app_name,
             )
@@ -280,106 +290,256 @@ class JobManager:
             self.config.movie_libraries if media_type == "movie"
             else self.config.tv_libraries
         )
-
         try:
             sections, excluded = await asyncio.to_thread(
                 self.plex.get_library_sections, media_type, allowed
             )
         except Exception as e:
             return {"ok": False, "error": f"Failed to query Plex libraries: {e}"}
-
         if not sections:
             return {"ok": False, "error": f"No library sections found for type '{media_type}'."}
 
         items: List[dict] = []
         for section in sections:
-            library_name = section.title
             try:
                 section_items = await asyncio.to_thread(section.all)
             except Exception as e:
-                return {"ok": False, "error": f"Failed to load items from '{library_name}': {e}"}
-
+                return {"ok": False, "error": f"Failed to load items from '{section.title}': {e}"}
             for obj in section_items:
-                year = getattr(obj, "year", None)
-                year_str = f" ({year})" if year else ""
                 items.append({
                     "id": str(obj.ratingKey),
                     "title": obj.title,
-                    "year": year,
-                    "library_name": library_name,
-                    "display_string": f"{obj.title}{year_str} [{library_name}]",
-                    "sort_key": obj.title.lower(),
-                    "plex_obj": obj,
-                    "section": section,
+                    "year": getattr(obj, "year", None),
+                    "library_name": section.title,
+                    "thumb": getattr(obj, "thumb", None),
+                    "seasons": getattr(obj, "childCount", None) if media_type == "show" else None,
+                    "sort_key": (getattr(obj, "titleSort", None) or obj.title).lower(),
                 })
-
         items.sort(key=lambda x: x["sort_key"])
         self._library_cache[media_type] = items
-        self._sections_cache[media_type] = sections
-
         return {
             "ok": True,
             "excluded": excluded,
             "sections": [s.title for s in sections],
             "count": len(items),
-            # Strip non-serialisable plex objects for the client payload.
-            "items": [
-                {
-                    "id": it["id"],
-                    "title": it["title"],
-                    "year": it["year"],
-                    "library_name": it["library_name"],
-                    "display_string": it["display_string"],
-                }
-                for it in items
-            ],
+            "items": [{k: v for k, v in it.items() if k != "sort_key"} for it in items],
         }
 
-    def get_cached_item(self, media_type: str, item_id: str) -> Optional[dict]:
-        for it in self._library_cache.get(media_type, []):
-            if it["id"] == item_id:
-                return it
-        return None
+    # ── Safety core plumbing ──────────────────────────────────────────
 
-    def get_all_cached(self, media_type: str) -> List[dict]:
-        return list(self._library_cache.get(media_type, []))
+    def guarded_plex(self) -> PlexClient:
+        """httpx client with the transport allow-list (GET + single-version DELETE only)."""
+        if self._guarded is None:
+            self._guarded = PlexClient(
+                self.config.plex_url, self.config.plex_token,
+                _stable_client_id(PLEX_PRODUCT), timeout=self.config.plex_timeout,
+                product=f"{self.config.app_name} {__version__}")
+        return self._guarded
 
-    async def get_seasons(self, show_id: str) -> dict:
-        """Return the season list for a show (plus an [All Seasons] sentinel)."""
-        item = self.get_cached_item("show", show_id)
-        if not item:
-            return {"ok": False, "error": "Show not found in cache. Reload the library."}
+    def target_index(self):
+        """A fresh index per operation (InfiniDysk content changes all the time)."""
+        src = self.config.target_source
+        if src == "webdav":
+            return WebDavIndex(self.config.infinidysk_webdav_url, self.config.target_mount_prefix,
+                               auth=self.config.infinidysk_webdav_auth)
+        if src == "scandir":
+            return ScandirIndex(self.config.target_mount_prefix)
+        return InfiniDyskDbIndex(self.config.infinidysk_db, self.config.target_mount_prefix,
+                                 min_expected=self.config.infinidysk_min_items)
 
-        show = item["plex_obj"]
+    def fs_guard(self, index=None) -> FsGuard:
+        return FsGuard(self.config.library_roots, self.mapper, index or self.target_index(),
+                       forbidden=self.config.protected_paths)
+
+    def storage_ok(self, index) -> tuple:
+        """Refuse to act when storage looks wrong: unreadable library roots or an untrustworthy index."""
+        for root in self.config.library_roots:
+            try:
+                with os.scandir(root) as it:
+                    next(it, None)
+            except OSError as e:
+                return False, f"library folder {root} is not readable ({e.strerror or e})"
+        if isinstance(index, InfiniDyskDbIndex):
+            try:
+                index.load()
+            except TargetIndexError as e:
+                return False, str(e)
+        return True, ""
+
+    def safety_status(self) -> dict:
+        return {"ok": self.safety_error is None, "error": self.safety_error,
+                "source": self.config.target_source}
+
+    # ── Check (on request, one movie or show) ─────────────────────────
+
+    async def check(self, rating_key: int) -> dict:
+        if self.safety_error:
+            return {"ok": False, "error": self.safety_error}
+        if not self.config.plex_token:
+            return {"ok": False, "error": "PLEX_TOKEN is not set."}
+
+        def _run():
+            index = self.target_index()
+            if isinstance(index, InfiniDyskDbIndex):
+                index.load()  # raises TargetIndexError with a readable reason
+            return check_item(self.guarded_plex(), self.fs_guard(index), rating_key)
+
         try:
-            seasons = await asyncio.to_thread(show.seasons)
+            result = await asyncio.to_thread(_run)
+        except TargetIndexError as e:
+            return {"ok": False, "error": f"Can't read InfiniDysk: {e}"}
+        except LookupError:
+            return {"ok": False, "error": "That item is no longer in Plex."}
         except Exception as e:
-            return {"ok": False, "error": f"Failed to load seasons for '{show.title}': {e}"}
+            logger.exception("check failed")
+            return {"ok": False, "error": f"Check failed: {e}"}
+        result["ok"] = True
+        return result
 
-        result = [{"id": "all", "title": "[All Seasons]", "type": "entire_show"}]
-        for season in seasons:
-            s_title = getattr(season, "title", None)
-            s_index = getattr(season, "index", None)
-            if not s_title or s_index is None:
-                continue
-            display = s_title if str(s_title).strip() else f"Season {s_index}"
-            result.append({
-                "id": str(season.ratingKey),
-                "index": s_index,
-                "title": display,
-                "type": "season",
+    async def image(self, src: str, width: int, height: int):
+        return await asyncio.to_thread(self.guarded_plex().image, src, width, height)
+
+    def activity(self, limit: int = 200) -> List[dict]:
+        return self.audit.recent(limit) if self.audit else []
+
+    # ── Remove (job) ──────────────────────────────────────────────────
+
+    async def start_remove(self, payload: dict) -> dict:
+        if self.is_busy():
+            return {"ok": False, "error": "Another operation is already running."}
+        if self.safety_error or self.audit is None:
+            return {"ok": False, "error": self.safety_error or "Audit log unavailable."}
+        try:
+            selections = [Selection(int(s["rating_key"]), int(s["media_id"]))
+                          for s in payload.get("selections", [])]
+        except (KeyError, TypeError, ValueError):
+            return {"ok": False, "error": "Malformed selection."}
+        if not selections:
+            return {"ok": False, "error": "Nothing selected."}
+        if len(set(selections)) != len(selections):
+            return {"ok": False, "error": "Duplicate selection."}
+
+        dry_run = self.config.default_dry_run if payload.get("dry_run") is None else bool(payload["dry_run"])
+        req = BatchRequest(selections=selections,
+                           confirmed=bool(payload.get("confirmed")),
+                           acknowledge_last_versions=bool(payload.get("acknowledge_last_versions")),
+                           actor="web")
+        redownload = bool(payload.get("redownload")) and self.config.search_after_purge_mode != "off"
+
+        job = self.new_job("remove")
+        self._active_job = job
+        asyncio.ensure_future(self._run_remove(job, req, dry_run, redownload))
+        return {"ok": True, "job_id": job.id, "count": len(selections), "dry_run": dry_run}
+
+    async def _run_remove(self, job: "Job", req: BatchRequest, dry_run: bool, redownload: bool) -> None:
+        try:
+            mode = "PRACTICE (dry run)" if dry_run else "LIVE"
+            job.log(f"[REMOVE] {mode}: {len(req.selections)} file(s) selected.")
+
+            def _execute():
+                index = self.target_index()
+                ex = Executor(self.guarded_plex(), self.fs_guard(index), self.audit, dry_run=dry_run,
+                              storage_ok=lambda: self.storage_ok(index),
+                              on_event=lambda ev: job._record("step", ev),
+                              cancelled=lambda: job.cancelled)
+                return ex.run(req)
+
+            result = await asyncio.to_thread(_execute)
+            for o in result.outcomes:
+                job.log(f"[REMOVE] {o.status.upper():8} {o.selection.rating_key}/{o.selection.media_id}: {o.message}")
+            if result.aborted:
+                job.log(f"[WARN] Stopped: {result.abort_reason}")
+
+            removed = [o for o in result.outcomes if o.status == "deleted"]
+            arr_note = None
+            if removed and not dry_run and (self.config.refresh_arr_after_purge or redownload):
+                arr_note = await self._arr_followup(job, result.batch_id, removed, redownload)
+            elif dry_run and result.removed and redownload:
+                arr_note = "Would ask Radarr/Sonarr to rescan and search."
+                for o in result.removed:
+                    job._record("step", {"key": f"{o.selection.rating_key}:{o.selection.media_id}",
+                                         "step": "arr", "state": "done", "text": arr_note})
+
+            await job.emit("summary", {
+                "dry_run": dry_run,
+                "aborted": result.aborted,
+                "reason": result.abort_reason,
+                "removed": sum(o.status in ("deleted", "dry_run") for o in result.outcomes),
+                "skipped": sum(o.status == "skipped" for o in result.outcomes),
+                "errors": sum(o.status == "error" for o in result.outcomes),
+                "arr": arr_note,
+                "outcomes": [{"key": f"{o.selection.rating_key}:{o.selection.media_id}",
+                              "status": o.status, "message": o.message} for o in result.outcomes],
             })
-        return {"ok": True, "seasons": result}
+        except Exception as e:
+            logger.exception("remove failed")
+            job.log(f"[ERROR] Remove failed: {e}")
+            await job.emit("summary", {"dry_run": dry_run, "aborted": True, "reason": str(e),
+                                       "removed": 0, "skipped": 0, "errors": 1, "outcomes": []})
+        finally:
+            self._finish_job(job)
 
-    def _get_season_obj(self, show_item: dict, season_id: str):
-        """Resolve a season id back to a Plex Season object (or the show for 'all')."""
-        show = show_item["plex_obj"]
-        if season_id == "all":
-            return show
-        for season in show.seasons():
-            if str(season.ratingKey) == season_id:
-                return season
-        return None
+    async def _arr_followup(self, job: "Job", batch_id: str, removed: list, redownload: bool) -> str:
+        """Rescan (and optionally monitor + search) in Radarr/Sonarr for what was removed.
+
+        Reuses the v2 ARR flow unchanged; it expects plexapi objects, so the affected show/movie is
+        fetched once each. Failures are logged and audited, never raised.
+        """
+        keys = [f"{o.selection.rating_key}:{o.selection.media_id}" for o in removed]
+        label = "Asking Radarr/Sonarr to re-download" if redownload else "Asking Radarr/Sonarr to rescan"
+        for k in keys:
+            job._record("step", {"key": k, "step": "arr", "state": "active", "text": label})
+
+        affected: Dict[Any, tuple] = {}
+        seasons: Dict[Any, set] = {}
+        episodes: Dict[Any, set] = {}
+        for o in removed:
+            it = o.item
+            top_key = it.grandparent_rating_key if it.type == "episode" else it.rating_key
+            if top_key not in affected:
+                try:
+                    obj = await asyncio.to_thread(self.plex.server.fetchItem, int(top_key))
+                    affected[top_key] = (obj, it.library_section_title)
+                except Exception as e:
+                    job.log(f"[WARN] Could not load '{it.grandparent_title or it.title}' for Radarr/Sonarr: {e}")
+                    continue
+            if it.type == "episode" and it.parent_index is not None:
+                seasons.setdefault(top_key, set()).add(int(it.parent_index))
+                if it.index is not None:
+                    episodes.setdefault(top_key, set()).add((int(it.parent_index), int(it.index)))
+
+        note = "Radarr/Sonarr: nothing matched"
+        try:
+            if affected:
+                debounce = self.config.arr_rescan_debounce
+                if debounce > 0:
+                    job.log(f"[ARR] Waiting {debounce}s before rescan (debounce)...")
+                    await asyncio.sleep(debounce)
+                await self._refresh_arr_items(job, affected)
+                if not self._rescan_commands:
+                    note = "Radarr/Sonarr: no matching title found (check LIBRARY_MAPPINGS and API keys)"
+                else:
+                    note = "Rescanned in Radarr/Sonarr"
+                if redownload and self._rescan_commands:
+                    self.purged_items = {}
+                    for key, (obj, lib) in affected.items():
+                        await self._track_purged_item_for_search(job, obj, lib, key, seasons, episodes)
+                    if self.pending_arr_count():
+                        await self._search_arr(job)
+                        note = "Radarr/Sonarr searching for replacements"
+            state = "done"
+        except Exception as e:
+            logger.exception("arr follow-up failed")
+            job.log(f"[ERROR] Radarr/Sonarr step failed: {e}")
+            note, state = f"Radarr/Sonarr step failed: {e}", "error"
+
+        for key, (obj, lib) in affected.items():
+            self.audit.record(AuditEntry(batch_id=batch_id, dry_run=False, actor="web", library=lib,
+                                         item_title=getattr(obj, "title", str(key)), rating_key=int(key),
+                                         arr_action=note, plex_result="arr follow-up"))
+        for k in keys:
+            job._record("step", {"key": k, "step": "arr", "state": state, "text": note})
+        return note
 
     # ── Job lifecycle ─────────────────────────────────────────────────
 
@@ -418,359 +578,7 @@ class JobManager:
             self._active_job = None
         logger.info("Job finished: %s (%s)", job.kind, job.id)
 
-    # ── Scan ──────────────────────────────────────────────────────────
-
-    async def start_scan(self, media_type: str, selection: dict) -> dict:
-        """Validate and launch a scan job. Returns {ok, job_id} or {ok:False,error}."""
-        if self.is_busy():
-            return {"ok": False, "error": "Another operation is already running."}
-
-        targets, error = self._build_scan_targets(media_type, selection)
-        if error:
-            return {"ok": False, "error": error}
-        if not targets:
-            return {"ok": False, "error": "Nothing selected to scan."}
-
-        job = self.new_job("scan")
-        self._active_job = job
-        season_obj = selection.get("_resolved_season")  # only set for single-show scans
-        asyncio.ensure_future(self._run_scan(job, media_type, targets, season_obj))
-        return {"ok": True, "job_id": job.id, "target_count": len(targets)}
-
-    def _build_scan_targets(self, media_type: str, selection: dict):
-        """Translate a UI selection into ScanTarget objects.
-
-        selection = {
-          "mode": "items",           # always item-based now
-          "item_ids": [...],          # the exact ids to scan
-          "season_id": "all"|"<id>",  # shows only, single-show scans
-        }
-
-        Note: there is deliberately no "scan the whole library" branch. The
-        client always sends the explicit set of ids to scan, including for its
-        "All" checkbox (which sends every id currently visible under the active
-        filter). This is a safety measure: a stale/old client that somehow asked
-        to scan everything gets "No items selected" instead of silently scanning
-        (and potentially later purging) the entire library.
-        """
-        targets: List[ScanTarget] = []
-
-        item_ids = selection.get("item_ids", [])
-        if not item_ids:
-            return [], "No items selected."
-
-        # TV single-show scan with a specific season is handled specially: we
-        # resolve the season object and stash it on the selection for the runner.
-        if media_type == "show" and len(item_ids) == 1:
-            show_item = self.get_cached_item("show", item_ids[0])
-            if not show_item:
-                return [], "Selected show not found in cache. Reload the library."
-            season_id = selection.get("season_id", "all")
-            season_obj = self._get_season_obj(show_item, season_id)
-            if season_obj is None:
-                return [], "Selected season could not be resolved."
-            selection["_resolved_season"] = season_obj
-            targets.append(ScanTarget(
-                plex_obj=show_item["plex_obj"],
-                library_section=show_item["section"],
-                library_name=show_item["library_name"],
-                display_title=show_item["title"],
-            ))
-            return targets, None
-
-        for item_id in item_ids:
-            it = self.get_cached_item(media_type, item_id)
-            if not it:
-                return [], "A selected item was not found in cache. Reload the library."
-            targets.append(ScanTarget(
-                plex_obj=it["plex_obj"],
-                library_section=it["section"],
-                library_name=it["library_name"],
-                display_title=it["title"],
-            ))
-        return targets, None
-
-    async def _run_scan(self, job: Job, media_type: str, targets: List[ScanTarget], season_obj,
-                        finish: bool = True) -> bool:
-        """Execute a scan, emitting log + result events. Ported from ScanningMixin.
-
-        Returns True if the scan ran to completion (or was cancelled cleanly),
-        False on error. ``finish=False`` lets the automatic chain reuse this
-        inside its own job without ending it.
-        """
-        ok = False
-        try:
-            self.broken_items_cache.clear()
-            self.last_broken_files = []
-            broken_payload: List[dict] = []
-
-            total = len(targets)
-            job.log(f"Starting scan of {total} {'item' if total == 1 else 'items'} "
-                    f"({'TV' if media_type == 'show' else 'Movies'})...")
-
-            for idx, target in enumerate(targets, start=1):
-                if job.cancelled:
-                    job.log("[CANCELLED] Scan cancelled by user.")
-                    break
-
-                job.log(f"[SCAN] Scanning {idx}/{total}: {target.display_title}")
-                await asyncio.sleep(0)
-
-                if media_type == "show":
-                    await self._scan_one_show(job, target, season_obj, broken_payload)
-                else:
-                    await self._scan_one_movie(job, target, broken_payload)
-
-            self.last_broken_files = broken_payload
-            job.log(f"Scan complete. Found {len(broken_payload)} unavailable media entries.")
-            await job.emit("scan_result", {"broken_files": broken_payload})
-            ok = True
-        except Exception as e:
-            job.log(f"[ERROR] Scan failed: {e}")
-        finally:
-            if finish:
-                self._finish_job(job)
-        return ok
-
-    async def _scan_one_movie(self, job: Job, target: ScanTarget, broken_payload: List[dict]) -> None:
-        if self.config.update_library_before_scanning:
-            ok = await self.plex.update_library(
-                target.plex_obj, "movie", target.library_section.key,
-                self.config.plex_scan_timeout, job.log,
-            )
-            if not ok:
-                job.log(f"[WARN] Library update failed for {target.display_title}, continuing...")
-
-        broken_files = await asyncio.to_thread(
-            self.plex.scan_item_for_broken_files, target.plex_obj, job.log
-        )
-        for broken in broken_files:
-            self._record_broken(target, broken, broken_payload,
-                                 label=f"[{target.display_title}] Movie")
-
-    async def _scan_one_show(self, job: Job, target: ScanTarget, season_obj, broken_payload: List[dict]) -> None:
-        # season_obj is set only for single-show scans; for multi/all, scan whole show.
-        scan_obj = season_obj if season_obj is not None else target.plex_obj
-        is_all_seasons = hasattr(scan_obj, "seasons")
-
-        if self.config.update_library_before_scanning:
-            if is_all_seasons:
-                job.log(f"[LIBRARY] Updating entire show: '{target.display_title}'")
-                await self.plex.update_library(
-                    scan_obj, "show", target.library_section.key,
-                    self.config.plex_scan_timeout, job.log,
-                )
-            else:
-                job.log(f"[LIBRARY] Updating season: '{getattr(scan_obj, 'title', '')}'")
-                await self.plex.update_library(
-                    scan_obj, "season", target.library_section.key,
-                    self.config.plex_scan_timeout, job.log,
-                )
-
-        try:
-            episodes = await asyncio.to_thread(scan_obj.episodes)
-        except Exception as e:
-            job.log(f"[ERROR] Failed to load episodes for '{target.display_title}': {e}")
-            return
-
-        total_eps = len(episodes)
-        for ep_idx, episode in enumerate(episodes, start=1):
-            if job.cancelled:
-                return
-            job.log(f"[SCAN] [{target.display_title}] "
-                    f"[{ep_idx}/{total_eps}] S{episode.seasonNumber:02d}E{episode.index:02d} - {episode.title}")
-            await asyncio.sleep(0)
-            broken_files = await asyncio.to_thread(
-                self.plex.scan_item_for_broken_files, episode, job.log
-            )
-            for broken in broken_files:
-                sn = broken["season_number"]
-                en = broken["episode_index"]
-                self._record_broken(
-                    target, broken, broken_payload,
-                    label=f"[{target.display_title}] S{sn:02d}E{en:02d}",
-                )
-
-    def _record_broken(self, target: ScanTarget, broken: dict, broken_payload: List[dict], label: str) -> None:
-        part_id = str(broken["part_id"])
-        self.broken_items_cache[part_id] = {
-            "parent_metadata_id": broken["parent_metadata_id"],
-            "media_id": broken["media_id"],
-            "part_id": broken["part_id"],
-            "file_path": broken["file_path"],
-            "season_number": broken.get("season_number"),    # None for movies
-            "episode_index": broken.get("episode_index"),    # None for movies
-            "media_obj": target.plex_obj,
-            "library_section": target.library_section,
-        }
-        broken_payload.append({
-            "part_id": part_id,
-            "file_path": broken["file_path"],
-            "label": label,
-            "display": f"{label} - Part {part_id}: {broken['file_path']}",
-        })
-
-    # ── Purge ─────────────────────────────────────────────────────────
-
-    async def start_purge(self, part_ids: Optional[List[str]], dry_run: Optional[bool]) -> dict:
-        """Launch a purge job. If part_ids is None, purge all from the last scan."""
-        if self.is_busy():
-            return {"ok": False, "error": "Another operation is already running."}
-        if not self.broken_items_cache:
-            return {"ok": False, "error": "No broken files to purge. Run a scan first."}
-
-        if part_ids is None:
-            part_ids = list(self.broken_items_cache.keys())
-        else:
-            part_ids = [pid for pid in part_ids if pid in self.broken_items_cache]
-        if not part_ids:
-            return {"ok": False, "error": "None of the requested items are in the current scan set."}
-
-        effective_dry_run = self.config.default_dry_run if dry_run is None else bool(dry_run)
-
-        job = self.new_job("purge")
-        self._active_job = job
-        asyncio.ensure_future(self._run_purge(job, part_ids, effective_dry_run))
-        return {"ok": True, "job_id": job.id, "count": len(part_ids), "dry_run": effective_dry_run}
-
-    async def _run_purge(self, job: Job, part_ids: List[str], dry_run: bool,
-                         finish: bool = True) -> bool:
-        """Execute a purge. Ported from PurgingMixin.
-
-        Returns True on completion, False on error. See _run_scan for ``finish``.
-        """
-        ok = False
-        try:
-            job.log(f"Starting purge ({'DRY-RUN' if dry_run else 'LIVE'})...")
-            media_items_to_refresh: Dict[Any, tuple] = {}
-            self.purged_items = {}
-            # Track which season numbers were purged per show (by ratingKey),
-            # so Sonarr monitors only the affected seasons.
-            purged_seasons: Dict[Any, set] = {}
-            # Track the specific (season, episode) pairs purged per show, so
-            # Sonarr monitors exactly the removed episodes (season-level monitoring
-            # alone does not flip existing episodes to monitored).
-            purged_episodes: Dict[Any, set] = {}
-            # Per show/movie (by ratingKey): (media_obj, library_name). The ARR
-            # lookup is done once per item AFTER the purge loop, when the full
-            # set of affected seasons is known.
-            affected_items: Dict[Any, tuple] = {}
-
-            total = len(part_ids)
-            purged_count = 0
-            removed_part_ids: List[str] = []
-
-            for index, part_id in enumerate(part_ids, start=1):
-                if job.cancelled:
-                    job.log("[CANCELLED] Purge cancelled by user.")
-                    break
-
-                cache_data = self.broken_items_cache.get(part_id, {})
-                parent_metadata_id = cache_data.get("parent_metadata_id")
-                media_id = cache_data.get("media_id")
-                file_path = cache_data.get("file_path")
-
-                if not (parent_metadata_id and media_id):
-                    continue
-
-                # 1) Filesystem removal (this is the broken-symlink / missing-file cleanup)
-                if file_path and os.path.lexists(file_path):
-                    if dry_run:
-                        job.log(f"[DRY-RUN: {index} of {total}] Would delete: {file_path}")
-                    else:
-                        try:
-                            os.remove(file_path)
-                            job.log(f"[DELETING: {index} of {total}] Deleted: {file_path}")
-                            purged_count += 1
-                        except Exception as e:
-                            job.log(f"[WARN] Failed to remove '{file_path}': {e}")
-                    await asyncio.sleep(0)
-                elif file_path:
-                    if dry_run:
-                        job.log(f"[DRY-RUN: {index} of {total}] Path not present on disk: {file_path}")
-                    else:
-                        job.log(f"[INFO: {index} of {total}] Path already gone: {file_path}")
-
-                # 2) Plex DB removal + ARR tracking (live only)
-                if not dry_run:
-                    if await asyncio.to_thread(
-                        self.plex.execute_media_item_purge, parent_metadata_id, media_id
-                    ):
-                        removed_part_ids.append(part_id)
-                        media_obj = cache_data.get("media_obj")
-                        section = cache_data.get("library_section")
-                        season_number = cache_data.get("season_number")
-                        episode_index = cache_data.get("episode_index")
-                        if media_obj and section:
-                            key = media_obj.ratingKey
-                            # Accumulate affected seasons + the specific episodes,
-                            # and remember the object/library for this show. The
-                            # ARR lookup is deferred until after the loop, once ALL
-                            # purged seasons/episodes are known, so a show with
-                            # broken episodes across several seasons monitors every
-                            # affected season and episode (not just the first seen).
-                            if season_number is not None:
-                                purged_seasons.setdefault(key, set()).add(int(season_number))
-                                if episode_index is not None:
-                                    purged_episodes.setdefault(key, set()).add(
-                                        (int(season_number), int(episode_index))
-                                    )
-                            if self.config.refresh_arr_after_purge and key not in media_items_to_refresh:
-                                media_items_to_refresh[key] = (media_obj, section.title)
-                            if key not in affected_items:
-                                affected_items[key] = (media_obj, section.title)
-                    else:
-                        job.log("[ERROR] Failed to purge item from Plex database.")
-                    await asyncio.sleep(0)
-
-            if dry_run:
-                job.log("Dry-run complete. No changes made.")
-                await job.emit("purge_result", {"dry_run": True, "removed": []})
-            else:
-                for pid in removed_part_ids:
-                    self.broken_items_cache.pop(pid, None)
-                job.log(f"Purge complete. {purged_count} file(s) purged.")
-
-                if media_items_to_refresh and self.config.refresh_arr_after_purge:
-                    # Debounce: give the filesystem deletions a moment to settle
-                    # before asking *arr to rescan, so the rescan doesn't read the
-                    # pre-delete state. (Firing the rescan immediately was landing
-                    # before the deletion registered, so a single rescan missed it
-                    # and a later manual refresh was needed.)
-                    debounce = self.config.arr_rescan_debounce
-                    if debounce > 0:
-                        job.log(f"[ARR] Waiting {debounce}s before rescan (debounce)...")
-                        await asyncio.sleep(debounce)
-                    await self._refresh_arr_items(job, media_items_to_refresh)
-
-                # ARR lookup, deferred until here so every affected season is
-                # known. Builds self.purged_items (movie ids / series ids + the
-                # full set of purged season numbers per show).
-                if self.config.search_after_purge_mode != "off":
-                    for key, (media_obj, library_name) in affected_items.items():
-                        await self._track_purged_item_for_search(
-                            job, media_obj, library_name, key, purged_seasons, purged_episodes
-                        )
-
-                pending = sum(len(v) for v in self.purged_items.values())
-                await job.emit("purge_result", {
-                    "dry_run": False,
-                    "removed": removed_part_ids,
-                    "pending_arr_search": pending,
-                })
-
-                if self.config.search_after_purge_mode == "all" and self.purged_items:
-                    job.log("[ARR-SEARCH] Auto-triggering search (mode=all)...")
-                    await self._search_arr(job)
-            ok = True
-        except Exception as e:
-            job.log(f"[ERROR] Purge failed: {e}")
-        finally:
-            if finish:
-                self._finish_job(job)
-        return ok
-
-    # ── ARR operations ────────────────────────────────────────────────
+    # ── ARR operations (carried over from v2) ─────────────────────────
 
     async def _refresh_arr_items(self, job: Job, items_dict: Dict) -> None:
         """Trigger an *arr rescan for each affected item, then send one summary
@@ -932,90 +740,6 @@ class JobManager:
 
     def pending_arr_count(self) -> int:
         return sum(len(v) for v in self.purged_items.values())
-
-    async def start_arr_search(self) -> dict:
-        if self.is_busy():
-            return {"ok": False, "error": "Another operation is already running."}
-        if not self.purged_items:
-            return {"ok": False, "error": "No purged items to search for."}
-        job = self.new_job("arr_search")
-        self._active_job = job
-        asyncio.ensure_future(self._run_arr_search(job))
-        return {"ok": True, "job_id": job.id, "count": self.pending_arr_count()}
-
-    async def _run_arr_search(self, job: Job) -> None:
-        try:
-            await self._search_arr(job)
-        finally:
-            self._finish_job(job)
-
-    # ── Automatic chain: Scan -> Purge -> Search ARR ──────────────────
-    #
-    # Runs entirely server-side as ONE job, so it completes regardless of
-    # whether any browser is connected. Previously the browser orchestrated the
-    # three steps, so backgrounding the page (iOS Safari drops the EventSource)
-    # broke the chain after whichever step was running.
-
-    async def start_auto(self, media_type: str, selection: dict, dry_run: Optional[bool]) -> dict:
-        if self.is_busy():
-            return {"ok": False, "error": "Another operation is already running."}
-        targets, error = self._build_scan_targets(media_type, selection)
-        if error:
-            return {"ok": False, "error": error}
-        if not targets:
-            return {"ok": False, "error": "Nothing selected to scan."}
-
-        effective_dry_run = self.config.default_dry_run if dry_run is None else bool(dry_run)
-        job = self.new_job("auto")
-        self._active_job = job
-        season_obj = selection.get("_resolved_season")
-        asyncio.ensure_future(self._run_auto(job, media_type, targets, season_obj, effective_dry_run))
-        return {"ok": True, "job_id": job.id, "target_count": len(targets),
-                "dry_run": effective_dry_run}
-
-    async def _run_auto(self, job: Job, media_type: str, targets: List[ScanTarget],
-                        season_obj, dry_run: bool) -> None:
-        try:
-            job.log(f">> AUTOMATIC: starting ({'DRY-RUN' if dry_run else 'LIVE'}).")
-
-            # Step 1: scan
-            if not await self._run_scan(job, media_type, targets, season_obj, finish=False):
-                job.log("[ERROR] Automatic stopped: scan failed.")
-                return
-            if job.cancelled:
-                job.log("[CANCELLED] Automatic stopped after scan.")
-                return
-            if not self.broken_items_cache:
-                job.log(">> AUTOMATIC: no broken files found. Nothing to purge. Done.")
-                return
-
-            # Step 2: purge everything found by this scan
-            if not await self._run_purge(job, list(self.broken_items_cache.keys()), dry_run,
-                                         finish=False):
-                job.log("[ERROR] Automatic stopped: purge failed.")
-                return
-            if job.cancelled:
-                job.log("[CANCELLED] Automatic stopped after purge.")
-                return
-            if dry_run:
-                job.log(">> AUTOMATIC: dry-run complete. No files deleted, no ARR search performed.")
-                return
-
-            # Step 3: ARR monitor + search
-            if self.config.search_after_purge_mode == "off":
-                job.log(">> AUTOMATIC: ARR search is disabled (SEARCH_AFTER_PURGE_MODE=off). Done.")
-                return
-            if self.pending_arr_count() == 0:
-                # Either nothing matched in Radarr/Sonarr, or mode=all already
-                # searched inside the purge step.
-                job.log(">> AUTOMATIC: nothing pending for Radarr/Sonarr search. Done.")
-                return
-            await self._search_arr(job)
-            job.log(">> AUTOMATIC: sequence complete.")
-        except Exception as e:
-            job.log(f"[ERROR] Automatic failed: {e}")
-        finally:
-            self._finish_job(job)
 
     @staticmethod
     def _rescan_timeout_for(is_movie: bool, season_count: int,
@@ -1189,3 +913,13 @@ class JobManager:
         self.purged_items = {}
         self._rescan_commands = {}
         await job.emit("arr_search_result", {"pending_arr_search": 0})
+
+
+class _NullIndex:
+    """Placeholder used only to validate the guard configuration at startup."""
+
+    def exists(self, target: str) -> bool:
+        raise TargetIndexError("no index")
+
+    def confirm_absent(self, target: str) -> bool:
+        raise TargetIndexError("no index")

@@ -5,13 +5,12 @@ Routes
 GET  /                      -> main UI (requires auth)
 GET  /login, POST /login    -> password gate
 POST /logout
-POST /api/libraries         -> load+cache movie/show list
-POST /api/seasons           -> seasons for a show
-POST /api/scan              -> start a scan job   -> {job_id}
-POST /api/purge             -> start a purge job  -> {job_id}
-POST /api/arr-search        -> start an ARR search job -> {job_id}
-POST /api/auto              -> start a server-side Scan->Purge->Search job -> {job_id}
-POST /api/cancel            -> request cancel of the active job
+POST /api/libraries         -> load+cache movie/show list (with poster paths)
+POST /api/check             -> on-request health check of one movie or show
+POST /api/remove            -> start a remove job (confirmed selections) -> {job_id}
+GET  /api/activity          -> recent audit-log entries
+GET  /api/image             -> poster/still proxied from Plex (token stays server-side)
+POST /api/cancel            -> stop the active job after the current file
 GET  /api/status            -> connection + busy + pending-arr + latest job snapshot
 GET  /api/events/{job_id}   -> SSE stream of log/result/done events (?after=<seq>)
 
@@ -37,6 +36,7 @@ from core.config import Config
 from app.job_manager import JobManager
 from app import auth
 from app.version import __version__
+from core.safety.plex_guard import ForbiddenPlexRequest
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -128,6 +128,8 @@ async def index(request: Request):
     # Attempt a connection so the UI can show status immediately.
     await manager.connect()
     errors = config.validation_errors()
+    if manager.safety_error:
+        errors = errors + [f"Removal is disabled: {manager.safety_error}"]
 
     return templates.TemplateResponse(request, "index.html", {
         "connected": manager.connected,
@@ -136,6 +138,7 @@ async def index(request: Request):
         "default_type": config.default_type,
         "default_dry_run": config.default_dry_run,
         "search_mode": config.search_after_purge_mode,
+        "plex_host": config.plex_url.split("//")[-1].split(":")[0],
         "plex_url": config.plex_url,
         "version": __version__,
         "app_name": config.app_name,
@@ -159,8 +162,8 @@ async def status(request: Request):
         "connected": manager.connected,
         "connection_error": manager.connection_error,
         "busy": manager.is_busy(),
-        "pending_arr_search": manager.pending_arr_count(),
         "job": manager.latest_job_info(),
+        "safety": manager.safety_status(),
     }
 
 
@@ -191,72 +194,51 @@ async def libraries(request: Request, payload: dict = Body(...)):
     return JSONResponse(result, status_code=200 if result.get("ok") else 502)
 
 
-@app.post("/api/seasons")
-async def seasons(request: Request, payload: dict = Body(...)):
+@app.post("/api/check")
+async def check(request: Request, payload: dict = Body(...)):
     guard = _require_auth_json(request)
     if guard:
         return guard
-    show_id = payload.get("show_id")
-    if not show_id:
-        return JSONResponse({"ok": False, "error": "show_id is required."}, status_code=400)
-    result = await manager.get_seasons(show_id)
+    try:
+        rating_key = int(payload.get("rating_key"))
+    except (TypeError, ValueError):
+        return JSONResponse({"ok": False, "error": "rating_key is required."}, status_code=400)
+    result = await manager.check(rating_key)
     return JSONResponse(result, status_code=200 if result.get("ok") else 502)
 
 
 # ── Operations ────────────────────────────────────────────────────────
 
-@app.post("/api/scan")
-async def scan(request: Request, payload: dict = Body(...)):
+@app.post("/api/remove")
+async def remove(request: Request, payload: dict = Body(...)):
     guard = _require_auth_json(request)
     if guard:
         return guard
-    media_type = payload.get("media_type")
-    if media_type not in ("movie", "show"):
-        return JSONResponse({"ok": False, "error": "media_type must be 'movie' or 'show'."}, status_code=400)
-    selection = {
-        "mode": payload.get("mode", "items"),
-        "item_ids": payload.get("item_ids", []),
-        "season_id": payload.get("season_id", "all"),
-    }
-    result = await manager.start_scan(media_type, selection)
+    result = await manager.start_remove(payload)
     return JSONResponse(result, status_code=200 if result.get("ok") else 409)
 
 
-@app.post("/api/purge")
-async def purge(request: Request, payload: dict = Body(...)):
+@app.get("/api/activity")
+async def activity(request: Request, limit: int = 200):
     guard = _require_auth_json(request)
     if guard:
         return guard
-    part_ids = payload.get("part_ids")  # None => purge all from last scan
-    dry_run = payload.get("dry_run")    # None => use config default
-    result = await manager.start_purge(part_ids, dry_run)
-    return JSONResponse(result, status_code=200 if result.get("ok") else 409)
+    return {"ok": True, "entries": manager.activity(max(1, min(limit, 1000)))}
 
 
-@app.post("/api/arr-search")
-async def arr_search(request: Request):
-    guard = _require_auth_json(request)
-    if guard:
-        return guard
-    result = await manager.start_arr_search()
-    return JSONResponse(result, status_code=200 if result.get("ok") else 409)
-
-
-@app.post("/api/auto")
-async def auto(request: Request, payload: dict = Body(...)):
-    guard = _require_auth_json(request)
-    if guard:
-        return guard
-    media_type = payload.get("media_type")
-    if media_type not in ("movie", "show"):
-        return JSONResponse({"ok": False, "error": "media_type must be 'movie' or 'show'."}, status_code=400)
-    selection = {
-        "mode": payload.get("mode", "items"),
-        "item_ids": payload.get("item_ids", []),
-        "season_id": payload.get("season_id", "all"),
-    }
-    result = await manager.start_auto(media_type, selection, payload.get("dry_run"))
-    return JSONResponse(result, status_code=200 if result.get("ok") else 409)
+@app.get("/api/image")
+async def image(request: Request, src: str, w: int = 300, h: int = 450):
+    if not _authed(request):
+        return Response(status_code=401)
+    w, h = max(40, min(w, 1600)), max(40, min(h, 1600))
+    try:
+        content, ctype = await manager.image(src, w, h)
+    except ForbiddenPlexRequest:
+        return Response(status_code=400)
+    except Exception:
+        return Response(status_code=404)
+    return Response(content, media_type=ctype,
+                    headers={"Cache-Control": "private, max-age=86400"})
 
 
 @app.post("/api/cancel")
@@ -266,7 +248,7 @@ async def cancel(request: Request):
         return guard
     job = manager._active_job
     if job and not job.done:
-        job.cancelled = True
+        job.cancelled = True  # the executor stops after the file it is working on
         return {"ok": True}
     return {"ok": False, "error": "No active job to cancel."}
 

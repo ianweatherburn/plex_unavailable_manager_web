@@ -18,13 +18,14 @@ COPY core ./core
 COPY models ./models
 COPY app ./app
 
-# Non-root user. NOTE: this user must be able to read AND delete the media
-# files on the mounted volumes (purge uses os.remove). Set PUID/PGID at build
-# or run time to match the owner of your media on the host. See README.
+# Non-root user. It must own (or be able to remove) the symlinks under /mnt/plex: the only thing
+# v3 ever deletes on disk is a broken symlink there (never a real file, never anything on the
+# InfiniDysk mount). Set PUID/PGID to the owner of those symlinks on the host. See README.
 ARG PUID=1000
 ARG PGID=1000
 RUN groupadd -g "${PGID}" appgrp 2>/dev/null || true \
- && useradd -u "${PUID}" -g "${PGID}" -M -s /usr/sbin/nologin appusr 2>/dev/null || true
+ && useradd -u "${PUID}" -g "${PGID}" -M -s /usr/sbin/nologin appusr 2>/dev/null || true \
+ && mkdir -p /config && chown "${PUID}:${PGID}" /config
 
 EXPOSE 8080
 

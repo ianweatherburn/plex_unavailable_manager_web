@@ -1,0 +1,207 @@
+"""Ordered, dry-run-aware execution of a confirmed removal batch.
+
+Per selected media version, in order:
+  1. fresh Plex read with checkFiles=1 (never cached check data)
+  2. disk probe of every missing part + classification; anything not BROKEN_LINK/GONE is skipped
+  3. unlink the dangling symlink(s) in the Plex library (fs_guard re-checks everything again)
+  4. Plex DELETE /library/metadata/{rk}/media/{mediaId}
+Radarr/Sonarr follow-up runs afterwards at batch level (see app.job_manager); a failure there never
+undoes a removal. Execution is sequential and stops at the first unexpected result.
+
+Before anything runs the batch must be confirmed, and if any item would lose its last file the
+"leaves Plex" acknowledgement must be set. Both are enforced here, not only in the UI.
+"""
+from __future__ import annotations
+
+import uuid
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Callable
+
+from .audit import AuditEntry, AuditLog
+from .classification import PartView, VersionClass, classify
+from .fs_guard import DiskState, FsGuard
+from .plex_guard import PlexClient, PlexItem, PlexMedia
+
+EventFn = Callable[[dict], None]
+
+
+@dataclass(frozen=True)
+class Selection:
+    rating_key: int
+    media_id: int
+
+
+@dataclass
+class BatchRequest:
+    selections: list[Selection]
+    confirmed: bool = False                  # the user pressed Remove on the review sheet
+    acknowledge_last_versions: bool = False  # required when any item loses its last file
+    actor: str | None = None
+
+
+@dataclass
+class ItemOutcome:
+    selection: Selection
+    status: str                      # "deleted" | "dry_run" | "skipped" | "error"
+    classification: str | None
+    message: str
+    item: PlexItem | None = None
+    last_version: bool = False
+
+
+@dataclass
+class BatchResult:
+    batch_id: str
+    dry_run: bool
+    aborted: bool = False
+    abort_reason: str | None = None
+    outcomes: list[ItemOutcome] = field(default_factory=list)
+
+    @property
+    def removed(self) -> list[ItemOutcome]:
+        return [o for o in self.outcomes if o.status in ("deleted", "dry_run")]
+
+
+def describe(item: PlexItem) -> str:
+    if item.type == "episode":
+        return f"{item.grandparent_title} S{(item.parent_index or 0):02d}E{(item.index or 0):02d} {item.title}"
+    return item.title
+
+
+def _key(sel: Selection) -> str:
+    return f"{sel.rating_key}:{sel.media_id}"
+
+
+class Executor:
+    def __init__(self, plex: PlexClient, fs: FsGuard, audit: AuditLog, *, dry_run: bool,
+                 storage_ok: Callable[[], tuple[bool, str]],
+                 on_event: EventFn | None = None, cancelled: Callable[[], bool] | None = None):
+        self.plex = plex
+        self.fs = fs
+        self.audit = audit
+        self.dry_run = dry_run
+        self.storage_ok = storage_ok
+        self.on_event = on_event or (lambda e: None)
+        self.cancelled = cancelled or (lambda: False)
+
+    def _step(self, sel: Selection, step: str, state: str, text: str = "") -> None:
+        self.on_event({"key": _key(sel), "step": step, "state": state, "text": text})
+
+    def evaluate(self, item: PlexItem, media: PlexMedia) -> tuple[VersionClass, str, list[PartView]]:
+        views: list[PartView] = []
+        for p in media.parts:
+            probe = self.fs.probe(p.file) if p.exists is False else None
+            views.append(PartView(p.file, p.exists, p.accessible, probe))
+        cls, reason = classify(views)
+        return cls, reason, views
+
+    def run(self, req: BatchRequest) -> BatchResult:
+        result = BatchResult(batch_id=uuid.uuid4().hex[:12], dry_run=self.dry_run)
+
+        if not req.confirmed:
+            result.aborted, result.abort_reason = True, "not confirmed by the user"
+            return result
+
+        ok, why = self.storage_ok()
+        if not ok:
+            result.aborted, result.abort_reason = True, f"storage check failed: {why}"
+            return result
+
+        by_item: dict[int, set[int]] = defaultdict(set)
+        for s in req.selections:
+            by_item[s.rating_key].add(s.media_id)
+
+        # Fresh reads up front so last-version status is known before anything is touched.
+        items: dict[int, PlexItem] = {}
+        for rk in by_item:
+            try:
+                items[rk] = self.plex.item(rk, check_files=True)
+            except Exception as e:  # noqa: BLE001 - any read failure aborts the whole batch
+                result.aborted, result.abort_reason = True, f"cannot read item {rk} from Plex: {e}"
+                return result
+
+        last_version_items = {rk for rk, ids in by_item.items()
+                              if {m.media_id for m in items[rk].media} <= ids}
+        if last_version_items and not req.acknowledge_last_versions:
+            result.aborted, result.abort_reason = True, (
+                f"{len(last_version_items)} item(s) would leave Plex; acknowledgement required")
+            return result
+
+        for sel in req.selections:
+            if self.cancelled():
+                result.aborted, result.abort_reason = True, "stopped by user"
+                break
+            outcome = self._one(result.batch_id, req.actor, items[sel.rating_key], sel)
+            outcome.last_version = sel.rating_key in last_version_items
+            result.outcomes.append(outcome)
+            if outcome.status == "error":
+                result.aborted, result.abort_reason = True, outcome.message
+                break
+        return result
+
+    def _one(self, batch_id: str, actor: str | None, item: PlexItem, sel: Selection) -> ItemOutcome:
+        entry = AuditEntry(batch_id=batch_id, dry_run=self.dry_run, actor=actor, item_title=describe(item),
+                           library=item.library_section_title or str(item.library_section_id),
+                           rating_key=sel.rating_key, media_id=sel.media_id)
+        self._step(sel, "check", "active", "Confirming the file is gone")
+        media = next((m for m in item.media if m.media_id == sel.media_id), None)
+        if media is None:
+            entry.plex_result = "skipped: version no longer exists"
+            self.audit.record(entry)
+            self._step(sel, "check", "skipped", "Already removed")
+            return ItemOutcome(sel, "skipped", None, entry.plex_result, item)
+
+        cls, reason, views = self.evaluate(item, media)
+        entry.classification = cls.value
+        entry.part_paths = [v.plex_path for v in views]
+        entry.link_targets = [v.probe.link_target for v in views if v.probe and v.probe.link_target]
+        if not cls.deletable:
+            entry.plex_result = f"skipped: {reason}"
+            self.audit.record(entry)
+            self._step(sel, "check", "skipped", f"Left alone: {reason}")
+            return ItemOutcome(sel, "skipped", cls.value, reason, item)
+        self._step(sel, "check", "done", "File confirmed missing")
+
+        try:
+            disk_msgs = []
+            dangling = [v for v in views if v.probe and v.probe.state is DiskState.DANGLING_LINK]
+            if dangling:
+                self._step(sel, "unlink", "active", "Removing broken link")
+            for v in dangling:
+                ok, msg = self.fs.unlink_dangling(v.plex_path, self.dry_run)
+                disk_msgs.append(msg)
+                if not ok:
+                    entry.disk_action = "; ".join(disk_msgs)
+                    self._step(sel, "unlink", "error", msg)
+                    return self._fail(entry, sel, cls, f"disk step refused: {msg}", item)
+            entry.disk_action = "; ".join(disk_msgs) or "none"
+            self._step(sel, "unlink", "done",
+                       ("Would remove broken link" if self.dry_run else "Broken link removed")
+                       if dangling else "No link on disk")
+
+            self._step(sel, "plex", "active", "Clearing from Plex")
+            if self.dry_run:
+                entry.plex_result = f"DRY: would DELETE media {sel.media_id} of {sel.rating_key}"
+                self.audit.record(entry)
+                self._step(sel, "plex", "done", "Would clear from Plex")
+                return ItemOutcome(sel, "dry_run", cls.value, entry.plex_result, item)
+
+            status = self.plex.delete_media_version(sel.rating_key, sel.media_id)
+            entry.http_status = status
+            if status not in (200, 204):
+                self._step(sel, "plex", "error", f"Plex answered HTTP {status}")
+                return self._fail(entry, sel, cls, f"Plex delete returned HTTP {status}", item)
+            entry.plex_result = "deleted"
+            self.audit.record(entry)
+            self._step(sel, "plex", "done", "Cleared from Plex")
+            return ItemOutcome(sel, "deleted", cls.value, "deleted", item)
+        except Exception as e:  # noqa: BLE001
+            return self._fail(entry, sel, cls, f"{type(e).__name__}: {e}", item)
+
+    def _fail(self, entry: AuditEntry, sel: Selection, cls: VersionClass, msg: str,
+              item: PlexItem | None) -> ItemOutcome:
+        entry.error = msg
+        entry.plex_result = entry.plex_result or "error"
+        self.audit.record(entry)
+        return ItemOutcome(sel, "error", cls.value, msg, item)

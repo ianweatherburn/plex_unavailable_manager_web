@@ -1,159 +1,222 @@
 {% extends "base.html" %}
 {% block title %}{{ app_name | default('Plex Unavailable Manager') }}{% endblock %}
 {% block body %}
-<div id="app"
+<div id="app" class="app"
      data-default-type="{{ default_type }}"
      data-default-dry-run="{{ 'true' if default_dry_run else 'false' }}"
-     data-search-mode="{{ search_mode }}">
+     data-search-mode="{{ search_mode }}"
+     data-version="{{ version }}">
 
-  <!-- ── Header ─────────────────────────────────────────────── -->
-  <header class="topbar">
-    <div class="topbar__brand">
-      <span class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" focusable="false">
-          <rect x="13" y="9" width="38" height="46" rx="5" fill="none" stroke="currentColor" stroke-width="4"/>
-          <rect x="8.5" y="15" width="5" height="5.5" rx="1.5" fill="currentColor"/>
-          <rect x="8.5" y="29.25" width="5" height="5.5" rx="1.5" fill="currentColor"/>
-          <rect x="8.5" y="43.5" width="5" height="5.5" rx="1.5" fill="currentColor"/>
-          <rect x="50.5" y="15" width="5" height="5.5" rx="1.5" fill="currentColor"/>
-          <rect x="50.5" y="29.25" width="5" height="5.5" rx="1.5" fill="currentColor"/>
-          <rect x="50.5" y="43.5" width="5" height="5.5" rx="1.5" fill="currentColor"/>
-          <path d="M11 32 L22 28 L30 34 L38 28 L46 34 L53 30" fill="none" stroke="var(--bg-raised)" stroke-width="8" stroke-linejoin="round" stroke-linecap="round"/>
-          <path d="M11 32 L22 28 L30 34 L38 28 L46 34 L53 30" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
-        </svg>
-      </span>
-      <div class="brand-text">
-        <span class="brand-title">{{ app_name | default('Plex Unavailable Manager') }}{% if version %} {{ version }}{% endif %}</span>
-        <span class="brand-host">{{ plex_url }}</span>
-      </div>
-    </div>
-
-    <div class="topbar__status">
-      <button id="conn-pill" type="button" class="pill {{ 'pill--ok' if connected else 'pill--bad pill--action' }}"
-              title="{{ 'Connected to Plex' if connected else 'Disconnected — tap to reconnect' }}">
-        <span class="pill__dot"></span>
-        <span id="conn-text">{{ 'Connected' if connected else 'Disconnected' }}</span>
-      </button>
-    </div>
-
-    <div class="topbar__controls">
-      <label class="dryrun" title="When on, no files are deleted and no Plex/ARR changes are made.">
-        <input type="checkbox" id="dry-run-toggle" />
-        <span class="dryrun__track"><span class="dryrun__thumb"></span></span>
-        <span class="dryrun__label" id="dry-run-label">Dry run</span>
-      </label>
-      <form method="post" action="/logout" class="logout-form">
-        <button class="btn btn--ghost btn--sm" type="submit">Sign out</button>
-      </form>
-    </div>
-  </header>
+  <div id="mode-banner" class="mode-banner" hidden>
+    <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l9 16H3z"/><path d="M12 10v4"/><path d="M12 17h.01"/></svg>
+    <span>Practice mode: nothing will be removed</span>
+    <button type="button" class="mode-banner__btn" data-nav="settings">Change</button>
+  </div>
 
   {% if config_errors %}
-  <div class="alert alert--warn banner" role="alert">
-    <strong>Configuration needs attention:</strong>
+  <div class="banner banner--warn" role="alert">
+    <strong>Configuration needs attention</strong>
     <ul>{% for e in config_errors %}<li>{{ e }}</li>{% endfor %}</ul>
   </div>
   {% endif %}
-  {% if not connected and connection_error %}
-  <div class="alert alert--error banner" role="alert">
-    Could not connect to Plex: {{ connection_error }}
-  </div>
-  {% endif %}
 
-  <!-- ── Workspace ─────────────────────────────────────────── -->
-  <main class="workspace">
+  <nav class="topnav" aria-label="Main">
+    <span class="topnav__brand">{{ app_name | default('Plex Unavailable Manager') }}</span>
+    <a href="#library" class="topnav__link" data-nav="library">Library</a>
+    <a href="#activity" class="topnav__link" data-nav="activity">Activity</a>
+    <a href="#settings" class="topnav__link" data-nav="settings">Settings</a>
+    <span class="topnav__spacer"></span>
+    <button id="conn-pill" type="button" class="pill {{ 'pill--ok' if connected else 'pill--bad' }}">
+      <span class="pill__dot"></span><span id="conn-text">{{ 'Plex connected' if connected else 'Plex offline' }}</span>
+    </button>
+  </nav>
 
-    <!-- Left: media selection -->
-    <section class="panel media-panel" aria-label="Media selection">
-      <div class="seg" role="tablist" aria-label="Media type">
-        <button class="seg__btn" id="seg-tv" role="tab" data-type="show">TV Shows</button>
-        <button class="seg__btn" id="seg-movies" role="tab" data-type="movie">Movies</button>
+  <main class="views">
+
+    <!-- ── Library ─────────────────────────────────────────── -->
+    <section id="view-library" class="view" aria-labelledby="lib-title">
+      <header class="view-head">
+        <div class="view-head__text">
+          <span class="eyebrow" id="lib-host">{{ plex_host }} · <span id="lib-conn">{{ 'Plex connected' if connected else 'Plex offline' }}</span></span>
+          <h1 id="lib-title" class="h1">Library</h1>
+        </div>
+        <button type="button" class="icon-btn" id="btn-reload" aria-label="Reload library list">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 4v5h-5"/></svg>
+        </button>
+      </header>
+
+      <div class="chips" role="tablist" aria-label="Media type">
+        <button type="button" class="chip" role="tab" data-type="show">Shows</button>
+        <button type="button" class="chip" role="tab" data-type="movie">Movies</button>
       </div>
+      <div class="chips chips--sub" id="section-chips" aria-label="Library"></div>
 
-      <div class="search-row">
-        <input id="search-box" class="field__input search-input" type="search"
-               placeholder="Filter library…" autocomplete="off" />
-        <button id="clear-search" class="btn btn--ghost btn--sm" title="Clear filter">Clear</button>
-      </div>
+      <label class="search">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="search" type="search" placeholder="Search" aria-label="Search the library" autocomplete="off" />
+      </label>
 
-      <div class="select-all-row">
-        <label class="check check--all">
-          <input type="checkbox" id="select-all" />
-          <span id="select-all-label">All shows</span>
-        </label>
-        <div class="select-all-row__right">
-          <span class="muted" id="selection-count">0 selected</span>
-          <button id="clear-selection" class="btn btn--ghost btn--sm" title="Clear all selected items" disabled>Clear selection</button>
+      <div id="poster-grid" class="poster-grid" aria-live="polite"></div>
+      <div id="grid-sentinel" class="grid-sentinel"></div>
+    </section>
+
+    <!-- ── Item (movie or show) ─────────────────────────────── -->
+    <section id="view-item" class="view view--item" hidden aria-labelledby="item-title">
+      <div class="hero">
+        <img id="hero-art" class="hero__art" alt="" hidden />
+        <div class="hero__shade"></div>
+        <button type="button" class="icon-btn icon-btn--glass hero__back" data-nav="library" aria-label="Back to library">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+        </button>
+        <div class="hero__id">
+          <div class="poster poster--hero" id="hero-poster"></div>
+          <div class="hero__text">
+            <h1 id="item-title" class="h2"></h1>
+            <span id="item-meta" class="hero__meta"></span>
+          </div>
         </div>
       </div>
 
-      <div id="media-list" class="media-list" aria-busy="false">
-        <div class="empty">Loading library…</div>
+      <div class="item-body">
+        <div class="item-actions">
+          <button type="button" class="btn btn--quiet" id="btn-check">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 4v5h-5"/></svg>
+            <span>Check files</span>
+          </button>
+          <button type="button" class="btn btn--accent-outline" id="btn-auto">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg>
+            <span>Fix automatically</span>
+          </button>
+        </div>
+        <p id="check-status" class="check-status muted"></p>
+
+        <div id="season-chips" class="chips"></div>
+        <div id="attention-row" class="attention-row" hidden>
+          <span id="attention-text" class="muted"></span>
+          <button type="button" class="link-btn" id="btn-select-all">Select all missing</button>
+        </div>
+        <div id="episodes" class="episodes"></div>
       </div>
 
-      <div id="seasons-block" class="seasons-block">
-        <div class="seasons-label">Seasons</div>
-        <div id="seasons-list" class="seasons-list">
-          <div class="muted small">Select a single show to choose a season.</div>
-        </div>
+      <div id="select-bar" class="select-bar" hidden>
+        <span class="select-bar__text">
+          <strong id="select-count"></strong>
+          <span id="select-sub" class="muted"></span>
+        </span>
+        <button type="button" class="btn btn--primary" id="btn-review">Review</button>
       </div>
     </section>
 
-    <!-- Right: actions, results, log -->
-    <section class="panel work-panel">
-      <div class="actions">
-        <button id="btn-scan" class="btn btn--primary">Scan for broken files</button>
-        <button id="btn-purge" class="btn btn--danger" disabled>Purge broken files</button>
-        {% if search_mode != 'off' %}
-        <button id="btn-arr" class="btn btn--accent" disabled>Search ARR (0)</button>
-        {% endif %}
-        <button id="btn-cancel" class="btn btn--ghost" disabled>Cancel</button>
-        <div class="actions__spacer"></div>
-        <label class="auto-toggle" title="When on, the Scan button runs all three steps in sequence: scan, purge, then search ARR.">
-          <input type="checkbox" id="auto-toggle" />
-          <span class="auto-toggle__track"><span class="auto-toggle__thumb"></span></span>
-          <span class="auto-toggle__label">Automatic?</span>
-        </label>
-        <button id="btn-clear-log" class="btn btn--ghost btn--sm">Clear log</button>
+    <!-- ── Progress ─────────────────────────────────────────── -->
+    <section id="view-progress" class="view view--narrow" hidden aria-labelledby="prog-title">
+      <span class="eyebrow" id="prog-eyebrow"></span>
+      <h1 id="prog-title" class="h1">Working…</h1>
+      <div class="progress">
+        <div class="progress__track" role="progressbar" aria-valuemin="0" id="prog-bar">
+          <div class="progress__fill" id="prog-fill"></div>
+        </div>
+        <span id="prog-count" class="progress__count"></span>
       </div>
-
-      <div class="results">
-        <div class="results__head">
-          <h2 class="results__title">Unavailable media parts</h2>
-          <div class="results__meta">
-            <label class="check check--sm">
-              <input type="checkbox" id="broken-select-all" />
-              <span>Select all</span>
-            </label>
-            <span class="muted small" id="broken-count">No scan yet</span>
-          </div>
-        </div>
-        <div id="broken-list" class="broken-list">
-          <div class="empty">Run a scan to list unavailable parts.</div>
-        </div>
+      <div id="prog-summary" class="summary" hidden></div>
+      <div id="prog-items" class="prog-items"></div>
+      <details class="techlog">
+        <summary>Technical log</summary>
+        <pre id="techlog"></pre>
+      </details>
+      <div class="prog-actions">
+        <button type="button" class="btn btn--quiet btn--block" id="btn-stop">Stop after this file</button>
+        <button type="button" class="btn btn--primary btn--block" id="btn-prog-back" hidden>Back</button>
+        <a href="#activity" class="link-btn center" data-nav="activity">View activity</a>
       </div>
+    </section>
 
-      <div class="logwrap">
-        <div class="logwrap__head">
-          <span class="logwrap__title">Activity log</span>
-          <span id="job-state" class="job-state job-state--idle">Idle</span>
-        </div>
-        <div id="activity-log" class="activity-log" aria-live="polite"></div>
+    <!-- ── Activity ─────────────────────────────────────────── -->
+    <section id="view-activity" class="view view--narrow" hidden aria-labelledby="act-title">
+      <header class="view-head">
+        <h1 id="act-title" class="h1">Activity</h1>
+        <button type="button" class="btn btn--quiet btn--sm" id="btn-export">Export CSV</button>
+      </header>
+      <div class="chips" id="act-filters">
+        <button type="button" class="chip is-on" data-filter="all">All</button>
+        <button type="button" class="chip" data-filter="removed">Removals</button>
+        <button type="button" class="chip" data-filter="practice">Practice runs</button>
+        <button type="button" class="chip" data-filter="skipped">Skipped</button>
+      </div>
+      <div id="activity-list" class="activity-list"></div>
+    </section>
+
+    <!-- ── Settings ─────────────────────────────────────────── -->
+    <section id="view-settings" class="view view--narrow" hidden aria-labelledby="set-title">
+      <h1 id="set-title" class="h1">Settings</h1>
+      <label class="setting">
+        <span class="setting__text">
+          <span class="setting__title">Practice mode</span>
+          <span class="muted">Shows what would be removed without changing anything.</span>
+        </span>
+        <input type="checkbox" id="practice-toggle" class="switch" />
+      </label>
+      <div class="setting">
+        <span class="setting__text">
+          <span class="setting__title">Plex</span>
+          <span class="muted" id="set-plex"></span>
+        </span>
+        <button type="button" class="btn btn--quiet btn--sm" id="btn-reconnect">Reconnect</button>
+      </div>
+      <div class="setting">
+        <span class="setting__text">
+          <span class="setting__title">Safety checks</span>
+          <span class="muted" id="set-safety"></span>
+        </span>
+      </div>
+      <div class="setting">
+        <span class="setting__text">
+          <span class="setting__title">Version</span>
+          <span class="muted">{{ app_name }} {{ version }}</span>
+        </span>
+        <form method="post" action="/logout"><button class="btn btn--quiet btn--sm" type="submit">Sign out</button></form>
       </div>
     </section>
   </main>
-</div>
 
-<!-- ── Confirm modal ───────────────────────────────────────── -->
-<div id="modal-backdrop" class="modal-backdrop" hidden>
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-    <h3 id="modal-title" class="modal__title">Confirm</h3>
-    <p id="modal-body" class="modal__body"></p>
-    <div class="modal__actions">
-      <button id="modal-cancel" class="btn btn--ghost">Cancel</button>
-      <button id="modal-confirm" class="btn btn--danger">Confirm</button>
-    </div>
-  </div>
+  <nav class="tabbar" aria-label="Main">
+    <a href="#library" class="tabbar__link" data-nav="library">
+      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="9" rx="1.5"/><rect x="3" y="15" width="7" height="6" rx="1.5"/><rect x="14" y="15" width="7" height="6" rx="1.5"/></svg>Library</a>
+    <a href="#activity" class="tabbar__link" data-nav="activity">
+      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Activity</a>
+    <a href="#settings" class="tabbar__link" data-nav="settings">
+      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10"/><path d="M18 7h2"/><circle cx="16" cy="7" r="2"/><path d="M4 17h4"/><path d="M12 17h8"/><circle cx="10" cy="17" r="2"/></svg>Settings</a>
+  </nav>
+
+  <!-- ── Review sheet ─────────────────────────────────────── -->
+  <dialog id="review" class="sheet" aria-labelledby="rv-title">
+    <form method="dialog" class="sheet__body" id="review-form">
+      <div class="sheet__grip" aria-hidden="true"></div>
+      <div class="sheet__head">
+        <h2 id="rv-title" class="h2"></h2>
+        <span id="rv-mode" class="tag"></span>
+      </div>
+      <p class="sheet__lede">These files are already gone from storage. This removes their broken links from your Plex folders and clears them from Plex. Good copies and your downloads are never touched.</p>
+      <div id="rv-keep" class="rv-group"></div>
+      <div id="rv-leave" class="rv-group"></div>
+      <label class="setting setting--card" id="rv-redownload-row">
+        <span class="setting__text">
+          <span class="setting__title" id="rv-redownload-title">Re-download</span>
+          <span class="muted" id="rv-redownload-sub"></span>
+        </span>
+        <input type="checkbox" id="rv-redownload" class="switch" />
+      </label>
+      <label class="ack" id="rv-ack-row" hidden>
+        <input type="checkbox" id="rv-ack" />
+        <span id="rv-ack-text"></span>
+      </label>
+      <div class="sheet__actions">
+        <button type="button" class="btn btn--quiet" id="rv-cancel">Cancel</button>
+        <button type="button" class="btn btn--danger" id="rv-go"></button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" hidden></div>
 </div>
 
 <script src="/static/app.js?v={{ version | default('0') }}" defer></script>

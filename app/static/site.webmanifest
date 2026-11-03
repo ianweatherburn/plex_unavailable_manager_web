@@ -1,11 +1,11 @@
 {
   "name": "Plex Unavailable Manager",
   "short_name": "PUM",
-  "description": "Find and purge unavailable media in Plex, then refresh Radarr/Sonarr.",
+  "description": "Find missing files in Plex, remove the broken links safely, and re-download with Radarr/Sonarr.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0e1116",
-  "theme_color": "#161b22",
+  "background_color": "#16181b",
+  "theme_color": "#16181b",
   "icons": [
     { "src": "/static/icon-192.png", "sizes": "192x192", "type": "image/png" },
     { "src": "/static/icon-512.png", "sizes": "512x512", "type": "image/png" },

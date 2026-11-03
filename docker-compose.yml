@@ -1,36 +1,27 @@
-# Plex Unavailable Manager — web edition
+# Plex Unavailable Manager v3 (web edition)
 #
-# IMPORTANT: media volume paths — read this carefully if you use symlinks.
+# VOLUMES: what the container can see, and why.
 #
-# The purge step deletes files with os.remove() using the EXACT paths Plex
-# reports, and the scan resolves each file to decide if it is broken. The
-# container must therefore see your media at the SAME absolute paths Plex uses.
+#   /mnt/plex  (read-write)  The Plex library folders that hold the symlinks. Must be mounted at the
+#                            SAME path Plex reports (or set PATH_MAP in .env). This is the only
+#                            writable media path, and the app only ever removes broken symlinks
+#                            inside LIBRARY_ROOTS.
+#   /infinidysk (read-only)  InfiniDysk's appdata (db.sqlite + its WAL). Used to answer "does this
+#                            link's target still exist?" with one query, instead of stat-ing every
+#                            file through the WebDAV/FUSE mount.
+#   /config    (read-write)  The append-only audit log.
 #
-# SYMLINKS: if your media files are symlinks that point to ANOTHER location
-# (e.g. an rclone/WebDAV mount), the container must see BOTH:
-#   1. the directory tree containing the symlinks (what Plex reports), AND
-#   2. the directory tree the symlinks point AT (the link targets).
-# If the container can see the symlinks but not their targets, every symlink
-# looks dangling from inside the container and the scan flags healthy files as
-# broken. The simplest way to guarantee both is to bind the common parent (here
-# /mnt) at the identical path, so links and targets resolve exactly as on the host.
-#
-# rclone / FUSE mounts: a FUSE mount created on the host is NOT visible inside a
-# container through an ordinary bind. The bind below therefore uses
-# `bind-propagation: rslave` so mounts that appear under /mnt on the host (like
-# an rclone mount at /mnt/remote/nzbdav) propagate into the container. Without
-# this, the container sees an empty dir where the rclone mount should be.
-#
-# If any media/targets live OUTSIDE /mnt (this setup also has parts under
-# /media/videos), add a bind for each such root too — see /media below.
+# The rclone/WebDAV mount (/mnt/remote/nzbdav) is deliberately NOT mounted: the app never needs to
+# read through it, so it physically cannot write to InfiniDysk. If you set TARGET_SOURCE=scandir you
+# must add it, read-only (see the commented block below).
 
 services:
   plex-unavailable-manager:
     build:
       context: .
       args:
-        # Match these to the UID/GID that OWNS your media files on the host,
-        # so the container can read and delete them.
+        # Match these to the UID/GID that OWNS the symlinks under /mnt/plex on the host,
+        # so the container can remove broken ones.
         PUID: ${PUID:-1000}
         PGID: ${PGID:-1000}
     image: plex-unavailable-manager-web:latest
@@ -39,30 +30,25 @@ services:
     env_file:
       - .env
     ports:
-      - "${PORT:-8080}:8080"
+      - "${PORT:-33400}:8080"
     volumes:
-      # ── Media: symlink tree AND symlink targets, at identical paths ──────
-      # Bind all of /mnt with rslave propagation so BOTH the symlinks (under
-      # /mnt/plex) and their targets (e.g. /mnt/remote/nzbdav, an rclone mount)
-      # are visible, and any FUSE mounts under /mnt propagate into the container.
-      # Writable (not read_only) because purge deletes the broken symlinks here
-      # with os.remove(); the symlink targets themselves are never written.
       - type: bind
-        source: /mnt
-        target: /mnt
-        bind:
-          propagation: rslave
-      # Parts that live outside /mnt (this setup has some under /media/videos).
-      # Read-only here: keep it read-only unless the app also needs to purge
-      # symlinks located under /media. Remove this line if you have no media
-      # outside /mnt.
+        source: /mnt/plex
+        target: /mnt/plex
       - type: bind
-        source: /media
-        target: /media
+        source: ${INFINIDYSK_APPDATA:-/home/iwadmin/docker/appdata/nzbdav}
+        target: /infinidysk
         read_only: true
-        bind:
-          propagation: rslave
-      # ────────────────────────────────────────────────────────────────────
+      - type: bind
+        source: ./config
+        target: /config
+      # Only for TARGET_SOURCE=scandir (slower; reads through the FUSE mount):
+      # - type: bind
+      #   source: /mnt/remote/nzbdav
+      #   target: /mnt/remote/nzbdav
+      #   read_only: true
+      #   bind:
+      #     propagation: rslave
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status==200 else 1)"]
       interval: 30s

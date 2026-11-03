@@ -1,827 +1,805 @@
-/* ============================================================
-   Plex Unavailable Manager — web edition (client)
-   Vanilla JS. Drives selection, scan/purge/ARR flows, and the
-   SSE live log. No build step, no framework runtime.
-   ============================================================ */
+/* Plex Unavailable Manager v3 front end. No build step, no framework.
+ *
+ * Views (hash routed): #library, #item/<ratingKey>, #progress, #activity, #settings.
+ * Flow: open a show or movie -> its files are checked on request -> tick missing files (or
+ * "Fix automatically" ticks them all) -> review sheet -> remove job streamed over SSE.
+ */
 (() => {
   "use strict";
 
-  const app = document.getElementById("app");
-  const DEFAULT_TYPE = app.dataset.defaultType === "Movies" ? "movie" : "show";
-  const DEFAULT_DRY  = app.dataset.defaultDryRun === "true";
-  const SEARCH_MODE  = app.dataset.searchMode;
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+  const appEl = $("#app");
+  const searchMode = appEl.dataset.searchMode || "manual";
 
-  // ── State ───────────────────────────────────────────────
-  const state = {
-    mediaType: DEFAULT_TYPE,      // "movie" | "show"
-    items: [],                    // cached library items (id,title,year,library_name,display_string)
-    selected: new Set(),          // selected item ids
-    allSelected: false,           // "All" toggle
-    seasons: [],                  // seasons for the single selected show
-    selectedSeason: "all",
-    broken: [],                   // last scan's broken files
-    brokenSelected: new Set(),    // selected part_ids in results
-    busy: false,
-    dryRun: DEFAULT_DRY,
-    auto: false,
-    pendingArr: 0,
-    stream: null,                 // live EventSource, if any
-    streamJobId: null,            // job the page is following (stays set across reconnects)
-    resumeStream: null,           // function to resume a dropped stream
-  };
-
-  // ── Elements ────────────────────────────────────────────
-  const el = {
-    segTv: document.getElementById("seg-tv"),
-    segMovies: document.getElementById("seg-movies"),
-    search: document.getElementById("search-box"),
-    clearSearch: document.getElementById("clear-search"),
-    selectAll: document.getElementById("select-all"),
-    selectAllLabel: document.getElementById("select-all-label"),
-    selectionCount: document.getElementById("selection-count"),
-    clearSelection: document.getElementById("clear-selection"),
-    mediaList: document.getElementById("media-list"),
-    seasonsBlock: document.getElementById("seasons-block"),
-    seasonsList: document.getElementById("seasons-list"),
-    btnScan: document.getElementById("btn-scan"),
-    btnPurge: document.getElementById("btn-purge"),
-    btnArr: document.getElementById("btn-arr"),
-    btnCancel: document.getElementById("btn-cancel"),
-    btnClearLog: document.getElementById("btn-clear-log"),
-    brokenList: document.getElementById("broken-list"),
-    brokenCount: document.getElementById("broken-count"),
-    brokenSelectAll: document.getElementById("broken-select-all"),
-    log: document.getElementById("activity-log"),
-    jobState: document.getElementById("job-state"),
-    connPill: document.getElementById("conn-pill"),
-    connText: document.getElementById("conn-text"),
-    dryToggle: document.getElementById("dry-run-toggle"),
-    dryLabel: document.getElementById("dry-run-label"),
-    autoToggle: document.getElementById("auto-toggle"),
-    modalBackdrop: document.getElementById("modal-backdrop"),
-    modalTitle: document.getElementById("modal-title"),
-    modalBody: document.getElementById("modal-body"),
-    modalConfirm: document.getElementById("modal-confirm"),
-    modalCancel: document.getElementById("modal-cancel"),
-  };
-
-  // ── Helpers ─────────────────────────────────────────────
-  const isMovies = () => state.mediaType === "movie";
-
-  function api(path, body) {
-    return fetch(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: body ? JSON.stringify(body) : undefined,
-    }).then(async (r) => {
-      const data = await r.json().catch(() => ({ ok: false, error: "Bad server response." }));
-      return { status: r.status, data };
-    });
-  }
-
-  function classifyLine(text) {
-    const t = text.toUpperCase();
-    if (t.includes("[ERROR]")) return "log-line--err";
-    if (t.includes("[WARN]")) return "log-line--warn";
-    if (t.includes("[OK]") || t.includes("COMPLETE")) return "log-line--ok";
-    if (t.includes("DRY-RUN")) return "log-line--dry";
-    if (t.startsWith("[SCAN]") || t.includes("[ARR")) return "log-line--info";
-    return "";
-  }
-
-  function logLine(text) {
-    const span = document.createElement("span");
-    span.className = "log-line " + classifyLine(text);
-    span.textContent = text;
-    el.log.appendChild(span);
-    el.log.scrollTop = el.log.scrollHeight;
-  }
-
-  function setJobState(s) {
-    el.jobState.className = "job-state job-state--" + s;
-    el.jobState.textContent = s === "running" ? "Running" : s === "done" ? "Done" : "Idle";
-  }
-
-  function setBusy(b) {
-    state.busy = b;
-    el.btnScan.disabled = b;
-    el.btnCancel.disabled = !b;
-    updatePurgeBtn();
-    updateArrBtn();
-    el.mediaList.setAttribute("aria-busy", String(b));
-  }
-
-  function updatePurgeBtn() {
-    el.btnPurge.disabled = state.busy || state.broken.length === 0;
-  }
-
-  function updateArrBtn() {
-    if (!el.btnArr) return;
-    el.btnArr.textContent = `Search ARR (${state.pendingArr})`;
-    el.btnArr.disabled = state.busy || state.pendingArr === 0;
-  }
-
-  function updateSelectionCount() {
-    const n = state.allSelected
-      ? visibleItems().length
-      : state.selected.size;
-    el.selectionCount.textContent = `${n} selected`;
-    el.selectionCount.classList.toggle("has-selection", n > 0);
-    // Clear button is enabled whenever there is anything to clear.
-    const hasAny = state.allSelected || state.selected.size > 0;
-    if (el.clearSelection) el.clearSelection.disabled = !hasAny;
-  }
-
-  // Clears all current selections (individual + the "All" pseudo-selection)
-  // and resets the season picker. Used by the Clear-selection button and
-  // automatically whenever the search filter changes.
-  function clearSelection() {
-    state.selected.clear();
-    state.allSelected = false;
-    state.seasons = [];
-    state.selectedSeason = "all";
-    if (el.selectAll) el.selectAll.checked = false;
-    if (!isMovies()) {
-      el.seasonsList.innerHTML = `<div class="muted small">Select a single show to choose a season.</div>`;
-    }
-    // Re-render so row highlights/checkboxes reset.
-    renderMediaList();
-  }
-
-  // ── Media type switch ───────────────────────────────────
-  function setMediaType(type) {
-    if (state.mediaType === type && state.items.length) return;
-    state.mediaType = type;
-    state.selected.clear();
-    state.allSelected = false;
-    state.seasons = [];
-    state.selectedSeason = "all";
-    el.segTv.setAttribute("aria-selected", String(type === "show"));
-    el.segMovies.setAttribute("aria-selected", String(type === "movie"));
-    el.selectAll.checked = false;
-    el.selectAllLabel.textContent = isMovies() ? "All movies" : "All shows";
-    el.seasonsBlock.classList.toggle("is-visible", !isMovies());
-    el.search.value = "";
-    lastSearchValue = "";
-    loadLibrary();
-  }
-
-  // ── Library loading ─────────────────────────────────────
-  async function loadLibrary() {
-    el.mediaList.innerHTML = `<div class="empty">Loading ${isMovies() ? "movies" : "shows"}…</div>`;
-    el.seasonsList.innerHTML = `<div class="muted small">Select a single show to choose a season.</div>`;
-    const { status, data } = await api("/api/libraries", { media_type: state.mediaType });
-    if (!data.ok) {
-      el.mediaList.innerHTML = `<div class="empty">Could not load library: ${escapeHtml(data.error || status)}</div>`;
-      logLine(`[ERROR] ${data.error || "Failed to load library."}`);
-      return;
-    }
-    state.items = data.items;
-    if (data.excluded && data.excluded.length) {
-      logLine(`>> Excluding ${data.excluded.length} library section(s): ${data.excluded.join(", ")}`);
-    }
-    logLine(`>> Loaded ${data.count} item(s) from ${data.sections.join(", ")}.`);
-    renderMediaList();
-  }
-
-  function visibleItems() {
-    const q = el.search.value.trim().toLowerCase();
-    if (!q) return state.items;
-    return state.items.filter((it) => it.display_string.toLowerCase().includes(q));
-  }
-
-  // Cap how many rows we build at once. Large libraries (movies OR TV shows) can
-  // hold several thousand items; rendering them all as DOM nodes on every filter
-  // keystroke blocks the main thread and makes typing feel laggy. This path is
-  // shared by both media types, so the cap applies equally to movies and shows.
-  // The user filters to narrow down anyway, so we render the first slice and
-  // show a hint.
-  const MAX_RENDERED_ROWS = 300;
-
-  function renderMediaList() {
-    const items = visibleItems();
-    if (!items.length) {
-      el.mediaList.innerHTML = `<div class="empty">No items match.</div>`;
-      updateSelectionCount();
-      return;
-    }
-    const shown = items.length > MAX_RENDERED_ROWS ? items.slice(0, MAX_RENDERED_ROWS) : items;
-    // Build the list as a single HTML string (much faster than creating and
-    // appending thousands of nodes individually), then parse once.
-    let html = "";
-    for (const it of shown) {
-      const sel = state.selected.has(it.id);
-      html +=
-        `<div class="media-row${sel ? " is-selected" : ""}" data-id="${escapeHtml(it.id)}" role="checkbox" aria-checked="${sel ? "true" : "false"}" tabindex="0">` +
-        `<input type="checkbox" tabindex="-1"${sel ? " checked" : ""} />` +
-        `<span class="media-row__text">${escapeHtml(it.title)}` +
-        (it.year ? ` <span class="media-row__lib">(${escapeHtml(String(it.year))})</span>` : "") +
-        ` <span class="media-row__lib">· ${escapeHtml(it.library_name)}</span></span></div>`;
-    }
-    if (items.length > MAX_RENDERED_ROWS) {
-      html +=
-        `<div class="media-more">Showing ${MAX_RENDERED_ROWS} of ${items.length}. ` +
-        `Type to narrow the results.</div>`;
-    }
-    el.mediaList.innerHTML = html;
-    updateSelectionCount();
-  }
-
-  // Single delegated handler for the whole media list (one listener regardless
-  // of item count, which keeps large libraries — movies and shows alike — fast).
-  // Toggles selection for the clicked row exactly once.
-  function onMediaListActivate(id) {
-    const willSelect = !state.selected.has(id);
-    toggleItem(id, willSelect);
-  }
-  el.mediaList.addEventListener("click", (e) => {
-    const row = e.target.closest(".media-row");
-    if (!row || !row.dataset.id) return;
-    onMediaListActivate(row.dataset.id);
-  });
-  el.mediaList.addEventListener("keydown", (e) => {
-    if (e.key !== " " && e.key !== "Enter") return;
-    const row = e.target.closest(".media-row");
-    if (!row || !row.dataset.id) return;
-    e.preventDefault();
-    onMediaListActivate(row.dataset.id);
-  });
-
-  function toggleItem(id, checked) {
-    // Selecting an individual item clears the "All" pseudo-selection.
-    if (state.allSelected) { state.allSelected = false; el.selectAll.checked = false; }
-    if (checked) state.selected.add(id); else state.selected.delete(id);
-
-    // Update just this row's visual state (no full re-render).
-    const row = el.mediaList.querySelector(`.media-row[data-id="${CSS.escape(id)}"]`);
-    if (row) {
-      row.classList.toggle("is-selected", checked);
-      row.setAttribute("aria-checked", checked ? "true" : "false");
-      const cb = row.querySelector("input");
-      if (cb) cb.checked = checked;
-    }
-
-    // Seasons: load when exactly one show is individually selected
-    if (!isMovies()) {
-      if (state.selected.size === 1) {
-        loadSeasons([...state.selected][0]);
-      } else {
-        state.seasons = [];
-        el.seasonsList.innerHTML = `<div class="muted small">Select a single show to choose a season.</div>`;
-      }
-    }
-    updateSelectionCount();
-  }
-
-  // ── Seasons ─────────────────────────────────────────────
-  async function loadSeasons(showId) {
-    el.seasonsList.innerHTML = `<div class="muted small">Loading seasons…</div>`;
-    const { data } = await api("/api/seasons", { show_id: showId });
-    if (!data.ok) {
-      el.seasonsList.innerHTML = `<div class="muted small">${escapeHtml(data.error || "Failed to load seasons.")}</div>`;
-      return;
-    }
-    state.seasons = data.seasons;
-    state.selectedSeason = "all";
-    renderSeasons();
-  }
-
-  function renderSeasons() {
-    const frag = document.createDocumentFragment();
-    for (const s of state.seasons) {
-      const row = document.createElement("label");
-      row.className = "season-row" + (state.selectedSeason === s.id ? " is-selected" : "");
-      row.innerHTML = `
-        <input type="radio" name="season" value="${s.id}" ${state.selectedSeason === s.id ? "checked" : ""} />
-        <span>${escapeHtml(s.title)}</span>`;
-      row.querySelector("input").addEventListener("change", () => {
-        state.selectedSeason = s.id;
-        renderSeasons();
-      });
-      frag.appendChild(row);
-    }
-    el.seasonsList.innerHTML = "";
-    el.seasonsList.appendChild(frag);
-  }
-
-  // ── Select-all ──────────────────────────────────────────
-  el.selectAll.addEventListener("change", () => {
-    state.allSelected = el.selectAll.checked;
-    if (state.allSelected) {
-      state.selected.clear();
-      // visually clear individual checks
-      el.mediaList.querySelectorAll(".media-row").forEach((r) => {
-        r.classList.remove("is-selected");
-        const cb = r.querySelector("input"); if (cb) cb.checked = false;
-      });
-      state.seasons = [];
-      el.seasonsList.innerHTML = `<div class="muted small">Scanning all — seasons not applicable.</div>`;
-    }
-    updateSelectionCount();
-  });
-
-  // ── Search ──────────────────────────────────────────────
-  // Changing the filter clears the current selection, so shows that scroll out
-  // of view can't remain silently selected and get scanned unexpectedly.
-  let searchTimer = null;
-  let lastSearchValue = "";
-  function onSearchChanged() {
-    const v = el.search.value.trim();
-    if (v !== lastSearchValue) {
-      lastSearchValue = v;
-      clearSelection();   // also re-renders the list
-    } else {
-      renderMediaList();
-    }
-  }
-  el.search.addEventListener("input", () => {
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(onSearchChanged, 250);
-  });
-  // Cmd/Ctrl+Backspace clears the whole filter (not just cursor-to-start).
-  el.search.addEventListener("keydown", (e) => {
-    if (e.key === "Backspace" && (e.metaKey || e.ctrlKey)) {
-      e.preventDefault();
-      if (el.search.value !== "") {
-        el.search.value = "";
-        clearTimeout(searchTimer);
-        if (lastSearchValue !== "") { lastSearchValue = ""; clearSelection(); }
-        else { renderMediaList(); }
-      }
-    }
-  });
-  el.clearSearch.addEventListener("click", () => {
-    el.search.value = "";
-    clearTimeout(searchTimer);
-    if (lastSearchValue !== "") { lastSearchValue = ""; clearSelection(); }
-    else { renderMediaList(); }
-    el.search.focus();
-  });
-
-  // Clear-selection button
-  if (el.clearSelection) {
-    el.clearSelection.addEventListener("click", () => {
-      clearSelection();
-      updateSelectionCount();
-    });
-  }
-
-  // ── Build scan selection payload ────────────────────────
-  function buildScanPayload() {
-    if (state.allSelected) {
-      // "All" means all items CURRENTLY VISIBLE under the active filter, not the
-      // entire library. Send them as explicit ids so a filtered "All" only scans
-      // the filtered results.
-      const ids = visibleItems().map((it) => it.id);
-      return {
-        media_type: state.mediaType,
-        mode: "items",
-        item_ids: ids,
-        season_id: (!isMovies() && ids.length === 1) ? state.selectedSeason : "all",
-      };
-    }
-    const ids = [...state.selected];
-    return {
-      media_type: state.mediaType,
-      mode: "items",
-      item_ids: ids,
-      season_id: (!isMovies() && ids.length === 1) ? state.selectedSeason : "all",
-    };
-  }
-
-  // ── SSE plumbing ────────────────────────────────────────
-  // Jobs run server-side regardless of whether this page is connected. The
-  // stream is just a view onto them: if it drops (iOS Safari kills it when the
-  // page is backgrounded), we resume from the last event id we saw once the
-  // page is visible again, so nothing is missed or duplicated.
-  //
-  // Returns a Promise that resolves with a map of the result events seen
-  // (e.g. {scan: {...}} or {purge: {...}}) once the job emits `done`.
+  const PRACTICE_KEY = "pum.practice";
   const LAST_SEEN_KEY = "pum.lastSeenJob";
-  function getLastSeenJob() { try { return localStorage.getItem(LAST_SEEN_KEY); } catch (_) { return null; } }
-  function setLastSeenJob(id) { try { localStorage.setItem(LAST_SEEN_KEY, id); } catch (_) {} }
+  const LABELS_KEY = "pum.jobLabels";
+  const PAGE = 90;
 
-  function streamJob(jobId, onResult, after = 0) {
+  const state = {
+    type: (appEl.dataset.defaultType || "").toLowerCase().startsWith("movie") ? "movie" : "show",
+    lib: { show: null, movie: null },     // loaded library payloads
+    section: "all",
+    query: "",
+    rendered: 0,
+    filtered: [],
+    item: null,                            // last check result
+    itemKey: null,
+    season: null,
+    showFine: false,
+    open: new Set(),                       // expanded episode cards (rating keys)
+    selected: new Set(),                   // "rk:mid"
+    practice: true,
+    busy: false,
+    stream: null,
+    streamJobId: null,
+    autoMode: false,
+    progress: null,                        // {jobId, title, itemKey, cards: Map}
+  };
+
+  // ── Utilities ──────────────────────────────────────────────────────
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const imgUrl = (src, w, h) => src ? `/api/image?src=${encodeURIComponent(src)}&w=${w}&h=${h}` : "";
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || one + "s")}`;
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (_) { return d; } },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (_) {} },
+  };
+
+  async function api(path, body) {
+    const opts = body === undefined ? {} : {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+    const r = await fetch(path, opts);
+    if (r.status === 401) { location.href = "/login"; throw new Error("Signed out"); }
+    let data = {};
+    try { data = await r.json(); } catch (_) {}
+    if (!r.ok || data.ok === false) throw new Error(data.error || `Request failed (${r.status})`);
+    return data;
+  }
+
+  let toastTimer = null;
+  function toast(msg, isError = false) {
+    const t = $("#toast");
+    t.textContent = msg;
+    t.className = "toast" + (isError ? " toast--error" : "");
+    t.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { t.hidden = true; }, isError ? 6000 : 3500);
+  }
+
+  function posterHtml(thumb, title, w = 240, h = 360) {
+    const img = thumb ? `<img src="${imgUrl(thumb, w, h)}" alt="" loading="lazy" onerror="this.remove()">` : "";
+    return `<span class="poster__fallback">${esc(title)}</span>${img}`;
+  }
+  function stillHtml(thumb, cls = "still") {
+    const img = thumb ? `<img src="${imgUrl(thumb, 320, 180)}" alt="" loading="lazy" onerror="this.remove()">` : "";
+    return `<div class="${cls}">${img}</div>`;
+  }
+
+  // ── Navigation ─────────────────────────────────────────────────────
+  const VIEWS = ["library", "item", "progress", "activity", "settings"];
+  function show(view) {
+    VIEWS.forEach((v) => { $(`#view-${v}`).hidden = v !== view; });
+    const tab = view === "item" || view === "progress" ? "library" : view;
+    $$(".tabbar__link, .topnav__link").forEach((a) => a.classList.toggle("is-on", a.dataset.nav === tab));
+    $("#select-bar").hidden = view !== "item" || state.selected.size === 0;
+    window.scrollTo(0, 0);
+  }
+
+  function route() {
+    const h = location.hash.replace(/^#/, "") || "library";
+    const [view, arg] = h.split("/");
+    if (view === "item" && arg) {
+      show("item");
+      if (state.itemKey !== arg || !state.item) openItem(arg);
+    } else if (view === "progress") {
+      if (state.progress) show("progress"); else location.hash = "#library";
+    } else if (view === "activity") {
+      show("activity"); loadActivity();
+    } else if (view === "settings") {
+      show("settings"); renderSettings();
+    } else {
+      show("library");
+      if (!state.lib[state.type]) loadLibrary();
+    }
+  }
+  window.addEventListener("hashchange", route);
+  document.addEventListener("click", (e) => {
+    const nav = e.target.closest("[data-nav]");
+    if (nav && nav.tagName !== "A") { location.hash = "#" + nav.dataset.nav; }
+  });
+
+  // ── Practice mode ──────────────────────────────────────────────────
+  function applyPractice() {
+    $("#mode-banner").hidden = !state.practice;
+    $("#practice-toggle").checked = state.practice;
+  }
+  $("#practice-toggle").addEventListener("change", (e) => {
+    state.practice = e.target.checked;
+    store.set(PRACTICE_KEY, state.practice);
+    applyPractice();
+    toast(state.practice ? "Practice mode on. Nothing will be removed." : "Practice mode off. Removals are real.");
+  });
+
+  // ── Library ────────────────────────────────────────────────────────
+  $$("[data-type]").forEach((b) => b.addEventListener("click", () => {
+    state.type = b.dataset.type;
+    state.section = "all";
+    renderTypeChips();
+    if (state.lib[state.type]) renderGrid(); else loadLibrary();
+  }));
+  function renderTypeChips() {
+    $$("[data-type]").forEach((b) => b.classList.toggle("is-on", b.dataset.type === state.type));
+    $("#search").placeholder = state.type === "show" ? "Search shows" : "Search movies";
+  }
+
+  async function loadLibrary(force = false) {
+    const type = state.type;
+    if (state.lib[type] && !force) return renderGrid();
+    $("#poster-grid").innerHTML = `<div class="empty">Loading ${type === "show" ? "shows" : "movies"}…</div>`;
+    try {
+      state.lib[type] = await api("/api/libraries", { media_type: type });
+      if (type === state.type) renderGrid();
+    } catch (e) {
+      $("#poster-grid").innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+    }
+  }
+  $("#btn-reload").addEventListener("click", () => loadLibrary(true));
+
+  let searchTimer = null;
+  $("#search").addEventListener("input", (e) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { state.query = e.target.value.trim().toLowerCase(); renderGrid(); }, 150);
+  });
+
+  function renderGrid() {
+    const lib = state.lib[state.type];
+    if (!lib) return;
+    const chips = $("#section-chips");
+    chips.hidden = lib.sections.length < 2;
+    chips.innerHTML = ["all", ...lib.sections].map((s) =>
+      `<button type="button" class="chip${state.section === s ? " is-on" : ""}" data-section="${esc(s)}">${s === "all" ? "All" : esc(s)}</button>`).join("");
+    $$("[data-section]", chips).forEach((b) => b.addEventListener("click", () => { state.section = b.dataset.section; renderGrid(); }));
+
+    state.filtered = lib.items.filter((it) =>
+      (state.section === "all" || it.library_name === state.section) &&
+      (!state.query || it.title.toLowerCase().includes(state.query)));
+    state.rendered = 0;
+    $("#poster-grid").innerHTML = state.filtered.length ? "" :
+      `<div class="empty">${state.query ? "Nothing matches that search." : "This library is empty."}</div>`;
+    renderMore();
+  }
+
+  function renderMore() {
+    const grid = $("#poster-grid");
+    const next = state.filtered.slice(state.rendered, state.rendered + PAGE);
+    const multi = (state.lib[state.type]?.sections.length || 0) > 1;
+    grid.insertAdjacentHTML("beforeend", next.map((it) => {
+      const meta = [it.year, it.seasons ? plural(it.seasons, "season") : null, multi && state.section === "all" ? it.library_name : null]
+        .filter(Boolean).join(" · ");
+      return `<button type="button" class="poster-card" data-key="${esc(it.id)}">
+        <div class="poster">${posterHtml(it.thumb, it.title)}</div>
+        <span class="poster-card__title">${esc(it.title)}</span>
+        <span class="poster-card__meta">${esc(meta)}</span></button>`;
+    }).join(""));
+    state.rendered += next.length;
+  }
+  $("#poster-grid").addEventListener("click", (e) => {
+    const card = e.target.closest(".poster-card");
+    if (card) location.hash = `#item/${card.dataset.key}`;
+  });
+  new IntersectionObserver((entries) => {
+    if (entries.some((e) => e.isIntersecting) && state.rendered < state.filtered.length) renderMore();
+  }, { rootMargin: "600px" }).observe($("#grid-sentinel"));
+
+  // ── Item: check on request ─────────────────────────────────────────
+  function libraryMeta(key) {
+    for (const t of ["show", "movie"]) {
+      const it = state.lib[t]?.items.find((x) => x.id === String(key));
+      if (it) return it;
+    }
+    return null;
+  }
+
+  function renderHero(info) {
+    $("#item-title").textContent = info.title || "";
+    const meta = [info.year, info.seasons ? plural(info.seasons, "season") : null, info.library].filter(Boolean);
+    $("#item-meta").textContent = meta.join(" · ");
+    $("#hero-poster").innerHTML = posterHtml(info.thumb, info.title, 200, 300);
+    const art = $("#hero-art");
+    if (info.art) { art.src = imgUrl(info.art, 1280, 720); art.hidden = false; art.onerror = () => { art.hidden = true; }; }
+    else { art.hidden = true; art.removeAttribute("src"); }
+  }
+
+  function openItem(key) {
+    state.itemKey = String(key);
+    state.item = null;
+    state.selected.clear();
+    state.open.clear();
+    state.season = null;
+    state.showFine = false;
+    const meta = libraryMeta(key);
+    renderHero(meta ? { title: meta.title, year: meta.year, thumb: meta.thumb, seasons: meta.seasons, library: meta.library_name } : {});
+    $("#episodes").innerHTML = "";
+    $("#season-chips").innerHTML = "";
+    $("#attention-row").hidden = true;
+    updateSelectBar();
+    runCheck();
+  }
+
+  async function runCheck() {
+    const key = state.itemKey;
+    const status = $("#check-status");
+    status.className = "check-status muted";
+    status.innerHTML = `<svg class="ico spin" viewBox="0 0 24 24" aria-hidden="true" style="width:14px;height:14px;vertical-align:-2px"><path d="M21 12a9 9 0 1 1-3-6.7"/></svg> Checking files…`;
+    $("#btn-check").disabled = $("#btn-auto").disabled = true;
+    try {
+      const r = await api("/api/check", { rating_key: Number(key) });
+      if (state.itemKey !== key) return null;
+      state.item = r;
+      const meta = libraryMeta(key);
+      renderHero({ ...r.item, seasons: meta?.seasons });
+      const took = r.duration_ms < 1000 ? "under a second" : `${(r.duration_ms / 1000).toFixed(r.duration_ms < 10000 ? 1 : 0)} s`;
+      status.textContent = `Checked just now · ${plural(r.counts.files, "file")} in ${took}`;
+      // keep only selections that are still removable
+      const valid = new Set(allVersions().filter((v) => v.ver.deletable).map((v) => v.key));
+      [...state.selected].forEach((k) => { if (!valid.has(k)) state.selected.delete(k); });
+      if (state.season === null || !r.seasons.some((s) => s.season === state.season)) {
+        const first = r.seasons.find((s) => s.attention) || r.seasons[0];
+        state.season = first ? first.season : null;
+      }
+      r.seasons.forEach((s) => s.episodes.forEach((e) => { if (e.state !== "ok") state.open.add(e.rating_key); }));
+      renderItem();
+      return r;
+    } catch (e) {
+      status.className = "check-status check-status--bad";
+      status.textContent = e.message;
+      return null;
+    } finally {
+      $("#btn-check").disabled = $("#btn-auto").disabled = false;
+    }
+  }
+  $("#btn-check").addEventListener("click", runCheck);
+
+  function allVersions() {
+    const out = [];
+    (state.item?.seasons || []).forEach((s) => s.episodes.forEach((ep) => ep.versions.forEach((ver) =>
+      out.push({ key: `${ep.rating_key}:${ver.media_id}`, ep, ver }))));
+    return out;
+  }
+
+  function epName(ep) {
+    if (state.item?.item.type === "movie") return ep.title;
+    return `S${ep.season ?? "?"} E${ep.index ?? "?"} · ${ep.title}`;
+  }
+
+  function renderItem() {
+    const r = state.item;
+    if (!r) return;
+    const isShow = r.item.type === "show";
+    const chips = $("#season-chips");
+    chips.hidden = !isShow || r.seasons.length < 2;
+    chips.innerHTML = r.seasons.map((s) => {
+      const label = `${s.title} · ${s.attention || "OK"}`;
+      const quiet = !s.attention && s.season !== state.season ? " chip--quiet" : "";
+      return `<button type="button" class="chip${s.season === state.season ? " is-on" : ""}${quiet}" data-season="${s.season}">${esc(label)}</button>`;
+    }).join("");
+    $$("[data-season]", chips).forEach((b) => b.addEventListener("click", () => {
+      state.season = b.dataset.season === "null" ? null : Number(b.dataset.season);
+      state.showFine = false;
+      renderItem();
+    }));
+
+    const season = r.seasons.find((s) => s.season === state.season) || r.seasons[0];
+    const eps = season ? season.episodes : [];
+    const attention = eps.filter((e) => e.state !== "ok");
+    const fine = eps.filter((e) => e.state === "ok");
+    const removable = attention.flatMap((e) => e.versions.filter((v) => v.deletable));
+
+    const row = $("#attention-row");
+    row.hidden = attention.length === 0;
+    $("#attention-text").textContent = isShow
+      ? `${plural(attention.length, "episode")} ${attention.length === 1 ? "needs" : "need"} attention`
+      : "This movie needs attention";
+    $("#btn-select-all").hidden = removable.length === 0;
+
+    let html = attention.map(epCard).join("");
+    if (!attention.length) {
+      html += `<div class="empty">${isShow ? `Every episode in ${esc(season?.title || "this season")} plays fine.` : "This movie plays fine."}</div>`;
+    }
+    if (fine.length && isShow) {
+      html += `<button type="button" class="fine-toggle" id="fine-toggle">${state.showFine ? "Hide" : "Show"} ${plural(fine.length, "episode")} that ${fine.length === 1 ? "plays" : "play"} fine</button>`;
+      if (state.showFine) html += fine.map(epCard).join("");
+    }
+    $("#episodes").innerHTML = html;
+    const ft = $("#fine-toggle");
+    if (ft) ft.addEventListener("click", () => { state.showFine = !state.showFine; renderItem(); });
+    updateSelectBar();
+  }
+
+  function epCard(ep) {
+    const isOpen = state.open.has(ep.rating_key);
+    const selCount = ep.versions.filter((v) => state.selected.has(`${ep.rating_key}:${v.media_id}`)).length;
+    const leaving = selCount > 0 && selCount === ep.versions.length;
+    const isMovie = state.item.item.type === "movie";
+    const num = isMovie ? (state.item.item.year || "Movie") : `Episode ${ep.index ?? "?"}`;
+    const summary = selCount && !isOpen ? `${ep.summary} · ${selCount} selected` : ep.summary;
+    const versions = isOpen ? ep.versions.map((v) => verRow(ep, v)).join("") : "";
+    return `<article class="ep${isOpen ? " is-open" : ""}${leaving ? " ep--leaving" : ""}" data-ep="${ep.rating_key}">
+      <button type="button" class="ep__head" data-toggle="${ep.rating_key}" aria-expanded="${isOpen}">
+        ${stillHtml(ep.thumb)}
+        <span class="ep__text">
+          <span class="ep__num">${esc(num)}</span>
+          <span class="ep__title">${esc(ep.title)}</span>
+          <span class="ep__summary ep__summary--${ep.state}">${esc(summary)}</span>
+        </span>
+        <svg class="ico ep__chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+      </button>
+      ${versions}
+    </article>`;
+  }
+
+  function verRow(ep, v) {
+    const key = `${ep.rating_key}:${v.media_id}`;
+    if (v.deletable) {
+      const others = ep.versions.filter((x) => x.media_id !== v.media_id && x.class === "available").length;
+      const detail = others ? v.detail : `${v.detail.split(" · ")[0]} · leaves Plex until re-downloaded`;
+      return `<label class="ver ver--missing">
+        <input type="checkbox" data-sel="${key}"${state.selected.has(key) ? " checked" : ""}>
+        <span class="ver__text"><span class="ver__label">${esc(v.label)}</span>
+        <span class="ver__detail">${esc(detail)}</span></span></label>`;
+    }
+    if (v.class === "available") {
+      return `<div class="ver ver--ok">
+        <svg class="ico" viewBox="0 0 24 24" role="img" aria-label="Available"><path d="M5 12l5 5 9-10"/></svg>
+        <span class="ver__text"><span class="ver__label">${esc(v.label)}</span>
+        <span class="ver__detail">${esc(v.detail)} · kept</span></span></div>`;
+    }
+    const path = v.parts.map((p) => p.file).join("\n");
+    return `<div class="ver ver--blocked">
+      <svg class="ico" viewBox="0 0 24 24" role="img" aria-label="Needs a manual look"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><path d="M12 16h.01"/></svg>
+      <span class="ver__text"><span class="ver__label">${esc(v.label)}</span>
+      <span class="ver__detail">${esc(v.detail)} · left alone</span>
+      <span class="ver__path">${esc(path)}</span></span></div>`;
+  }
+
+  $("#episodes").addEventListener("click", (e) => {
+    const t = e.target.closest("[data-toggle]");
+    if (!t) return;
+    const rk = Number(t.dataset.toggle);
+    state.open.has(rk) ? state.open.delete(rk) : state.open.add(rk);
+    renderItem();
+  });
+  $("#episodes").addEventListener("change", (e) => {
+    const k = e.target.dataset.sel;
+    if (!k) return;
+    e.target.checked ? state.selected.add(k) : state.selected.delete(k);
+    renderItem();
+  });
+  $("#btn-select-all").addEventListener("click", () => {
+    const season = state.item.seasons.find((s) => s.season === state.season) || state.item.seasons[0];
+    season.episodes.forEach((ep) => ep.versions.forEach((v) => {
+      if (v.deletable) { state.selected.add(`${ep.rating_key}:${v.media_id}`); state.open.add(ep.rating_key); }
+    }));
+    renderItem();
+  });
+
+  function selectionGroups() {
+    const keep = [], leave = [];
+    const byEp = new Map();
+    allVersions().forEach(({ key, ep, ver }) => {
+      if (!state.selected.has(key)) return;
+      if (!byEp.has(ep.rating_key)) byEp.set(ep.rating_key, { ep, vers: [] });
+      byEp.get(ep.rating_key).vers.push(ver);
+    });
+    byEp.forEach(({ ep, vers }) => {
+      const stays = ep.versions.filter((v) => !vers.includes(v));
+      const row = { ep, vers, stays };
+      (stays.length ? keep : leave).push(row);
+    });
+    return { keep, leave };
+  }
+
+  function updateSelectBar() {
+    const n = state.selected.size;
+    const bar = $("#select-bar");
+    bar.hidden = n === 0 || $("#view-item").hidden;
+    if (!n) return;
+    const { keep, leave } = selectionGroups();
+    $("#select-count").textContent = `${plural(n, "missing file")} selected`;
+    const subs = [];
+    if (keep.length) subs.push(`${plural(keep.length, "good copy", "good copies")} ${keep.length === 1 ? "stays" : "stay"}`);
+    if (leave.length) subs.push(`${plural(leave.length, state.item.item.type === "movie" ? "movie" : "episode")} ${leave.length === 1 ? "leaves" : "leave"} Plex`);
+    $("#select-sub").textContent = subs.join(" · ");
+  }
+
+  // ── Fix automatically ──────────────────────────────────────────────
+  $("#btn-auto").addEventListener("click", async () => {
+    const r = await runCheck();  // always fresh
+    if (!r) return;
+    state.selected.clear();
+    allVersions().forEach(({ key, ver, ep }) => { if (ver.deletable) { state.selected.add(key); state.open.add(ep.rating_key); } });
+    renderItem();
+    if (!state.selected.size) { toast("Nothing to fix. Every file is present or needs a manual look."); return; }
+    openReview(true);
+  });
+
+  // ── Review sheet ───────────────────────────────────────────────────
+  $("#btn-review").addEventListener("click", () => openReview(false));
+
+  function arrName() { return state.item.item.type === "movie" ? "Radarr" : "Sonarr"; }
+
+  function openReview(auto) {
+    state.autoMode = auto;
+    const n = state.selected.size;
+    const { keep, leave } = selectionGroups();
+    const isMovie = state.item.item.type === "movie";
+    const show = state.item.item.title;
+    $("#rv-title").textContent = `Remove ${plural(n, "missing file")}?`;
+    const mode = $("#rv-mode");
+    mode.textContent = state.practice ? "PRACTICE" : "LIVE";
+    mode.className = "tag " + (state.practice ? "tag--practice" : "tag--live");
+
+    const row = ({ ep, vers, stays }, leaving) => {
+      const title = isMovie ? ep.title : `${show} · S${ep.season} E${ep.index}`;
+      const sub = leaving
+        ? (ep.versions.length > 1 ? "All copies missing." : "Only copy.") + " Watch history for it is lost."
+        : `${vers.map((v) => v.label.split(" · ")[0]).join(", ")} removed · ${stays.map((v) => v.label.split(" · ")[0]).join(", ")} stays`;
+      return `<div class="rv-row${leaving ? " rv-row--leave" : ""}">${stillHtml(ep.thumb, "still still--sm")}
+        <div class="rv-row__text"><span class="rv-row__title">${esc(title)}</span><span class="rv-row__sub">${esc(sub)}</span></div></div>`;
+    };
+    $("#rv-keep").innerHTML = keep.length
+      ? `<span class="rv-group__title rv-group__title--keep">GOOD COPY STAYS · ${keep.length}</span>` + keep.map((g) => row(g, false)).join("") : "";
+    const leaveWord = isMovie ? "MOVIE LEAVES PLEX" : (leave.length === 1 ? "EPISODE LEAVES PLEX" : "EPISODES LEAVE PLEX");
+    $("#rv-leave").innerHTML = leave.length
+      ? `<span class="rv-group__title rv-group__title--leave">${leaveWord} · ${leave.length}</span>` + leave.map((g) => row(g, true)).join("") : "";
+
+    const rd = $("#rv-redownload-row");
+    rd.hidden = searchMode === "off";
+    $("#rv-redownload").checked = searchMode !== "off";
+    $("#rv-redownload-title").textContent = `Re-download with ${arrName()}`;
+    const seasons = [...new Set(leave.concat(keep).map((g) => g.ep.season))].filter((s) => s !== null && s !== undefined);
+    $("#rv-redownload-sub").textContent = isMovie ? "Rescan, monitor, then search"
+      : `Rescan, monitor ${seasons.map((s) => "S" + s).join(", ") || "the season"}, then search`;
+
+    const ack = $("#rv-ack");
+    ack.checked = false;
+    $("#rv-ack-row").hidden = leave.length === 0;
+    $("#rv-ack-text").textContent = leave.length === 1
+      ? `I understand ${isMovie ? leave[0].ep.title : `S${leave[0].ep.season} E${leave[0].ep.index}`} leaves Plex until it is downloaded again`
+      : `I understand ${leave.length} ${isMovie ? "movies" : "episodes"} leave Plex until they are downloaded again`;
+    updateGo();
+    $("#review").showModal();
+  }
+  function updateGo() {
+    const n = state.selected.size;
+    const needsAck = !$("#rv-ack-row").hidden;
+    const go = $("#rv-go");
+    go.disabled = needsAck && !$("#rv-ack").checked;
+    go.textContent = state.practice ? `Practice run (${n})` : `Remove ${plural(n, "file")}`;
+    go.className = "btn " + (state.practice ? "btn--primary" : "btn--danger");
+  }
+  $("#rv-ack").addEventListener("change", updateGo);
+  $("#rv-cancel").addEventListener("click", () => $("#review").close());
+  $("#review").addEventListener("click", (e) => { if (e.target.id === "review") $("#review").close(); });
+  $("#rv-go").addEventListener("click", startRemove);
+
+  // ── Remove job + progress ──────────────────────────────────────────
+  const STEP_LABELS = {
+    check: "Confirm the file is gone",
+    unlink: "Remove the broken link",
+    plex: "Clear it from Plex",
+    arr: "Ask Radarr/Sonarr to re-download",
+  };
+
+  async function startRemove() {
+    const go = $("#rv-go");
+    go.disabled = true;
+    const selections = [...state.selected].map((k) => { const [rk, mid] = k.split(":"); return { rating_key: Number(rk), media_id: Number(mid) }; });
+    const redownload = !$("#rv-redownload-row").hidden && $("#rv-redownload").checked;
+    try {
+      const r = await api("/api/remove", {
+        selections, confirmed: true, acknowledge_last_versions: !$("#rv-ack-row").hidden && $("#rv-ack").checked,
+        redownload, dry_run: state.practice,
+      });
+      $("#review").close();
+      const labels = {
+        title: state.item.item.title, itemKey: state.itemKey, dryRun: r.dry_run, redownload,
+        arrName: arrName(),
+        items: allVersions().filter((v) => state.selected.has(v.key))
+          .map(({ key, ep, ver }) => ({ key, name: epName(ep), thumb: ep.thumb, version: ver.label.split(" · ")[0] })),
+      };
+      const all = store.get(LABELS_KEY, {});
+      all[r.job_id] = labels;
+      const ids = Object.keys(all);
+      ids.slice(0, Math.max(0, ids.length - 5)).forEach((id) => delete all[id]);
+      store.set(LABELS_KEY, all);
+      beginProgress(r.job_id, labels);
+      location.hash = "#progress";
+      followJob(r.job_id, 0);
+    } catch (e) {
+      toast(e.message, true);
+      updateGo();
+    }
+  }
+
+  function beginProgress(jobId, labels) {
+    const cards = new Map();
+    const steps = ["check", "unlink", "plex"].concat(labels.redownload ? ["arr"] : []);
+    labels.items.forEach((it) => cards.set(it.key, { ...it, steps: Object.fromEntries(steps.map((s) => [s, { state: "wait", text: "" }])) }));
+    state.progress = { jobId, labels, cards, done: false };
+    $("#prog-eyebrow").textContent = labels.title || "";
+    $("#prog-title").textContent = `${labels.dryRun ? "Practice run" : "Removing"}: ${plural(cards.size, "missing file")}`;
+    $("#prog-summary").hidden = true;
+    $("#techlog").textContent = "";
+    $("#btn-stop").hidden = false;
+    $("#btn-stop").disabled = false;
+    $("#btn-prog-back").hidden = true;
+    renderProgress();
+  }
+
+  function cardStatus(c) {
+    const vals = Object.values(c.steps);
+    if (vals.some((s) => s.state === "error")) return ["error", vals.find((s) => s.state === "error").text || "Failed"];
+    if (vals.some((s) => s.state === "skipped")) return ["skipped", vals.find((s) => s.state === "skipped").text || "Skipped"];
+    if (vals.every((s) => s.state === "done")) return ["done", state.progress.labels.dryRun ? "Done (practice)" : "Done"];
+    if (vals.some((s) => s.state === "active" || s.state === "done")) return ["active", "Working…"];
+    return ["wait", "Waiting"];
+  }
+
+  function renderProgress() {
+    const p = state.progress;
+    if (!p) return;
+    let finished = 0;
+    $("#prog-items").innerHTML = [...p.cards.values()].map((c) => {
+      const [st, text] = cardStatus(c);
+      if (st === "done" || st === "error" || st === "skipped") finished++;
+      const showSteps = st !== "wait";
+      const steps = Object.entries(c.steps).map(([name, s]) => {
+        const label = s.text || (name === "arr" ? `Ask ${p.labels.arrName || "Radarr/Sonarr"} to re-download` : STEP_LABELS[name]);
+        return `<li class="step step--${s.state}"><span class="step__dot"></span><span>${esc(label)}</span></li>`;
+      }).join("");
+      return `<article class="prog${st === "active" ? " prog--active" : ""}">
+        <div class="prog__head">${stillHtml(c.thumb, "still still--sm")}
+          <div class="ep__text"><span class="ep__title">${esc(c.name)}</span>
+          <span class="prog__status prog__status--${st}">${esc(text)}${c.version ? ` · ${esc(c.version)}` : ""}</span></div></div>
+        ${showSteps ? `<ol class="steps">${steps}</ol>` : ""}</article>`;
+    }).join("");
+    const total = p.cards.size || 1;
+    $("#prog-fill").style.width = `${Math.round((finished / total) * 100)}%`;
+    $("#prog-bar").setAttribute("aria-valuemax", String(total));
+    $("#prog-bar").setAttribute("aria-valuenow", String(finished));
+    $("#prog-count").textContent = `${finished} of ${p.cards.size}`;
+  }
+
+  function onStep(ev) {
+    const p = state.progress;
+    if (!p) return;
+    let c = p.cards.get(ev.key);
+    if (!c) {  // reattached without labels
+      c = { key: ev.key, name: `Item ${ev.key}`, thumb: null, steps: { check: { state: "wait", text: "" }, unlink: { state: "wait", text: "" }, plex: { state: "wait", text: "" } } };
+      p.cards.set(ev.key, c);
+    }
+    if (!c.steps[ev.step]) c.steps[ev.step] = { state: "wait", text: "" };
+    c.steps[ev.step] = { state: ev.state, text: ev.text || "" };
+    if (ev.state === "skipped" || ev.state === "error") {
+      Object.keys(c.steps).forEach((s) => { if (c.steps[s].state === "wait") c.steps[s].state = "skip-wait"; });
+    }
+    renderProgress();
+  }
+
+  function onSummary(s) {
+    const p = state.progress;
+    const box = $("#prog-summary");
+    let title, cls = "summary summary--ok";
+    if (s.dry_run) title = `Practice run complete: ${plural(s.removed, "file")} would be removed`;
+    else title = s.removed ? `Removed ${plural(s.removed, "missing file")}` : "Nothing was removed";
+    const lines = [];
+    if (s.skipped) lines.push(`${plural(s.skipped, "file")} left alone after re-checking.`);
+    if (s.errors || s.aborted) { cls = "summary summary--warn"; if (s.reason) lines.push(`Stopped: ${s.reason}`); }
+    if (s.arr) lines.push(s.arr);
+    box.className = cls;
+    box.innerHTML = `<span class="summary__title">${esc(title)}</span>${lines.map((l) => `<span class="muted">${esc(l)}</span>`).join("")}`;
+    box.hidden = false;
+    $("#prog-title").textContent = s.dry_run ? "Practice run finished" : "Finished";
+    if (p) {
+      // outcomes the stream did not cover (e.g. aborted before an item started)
+      (s.outcomes || []).forEach((o) => {
+        const c = p.cards.get(o.key);
+        if (c && o.status === "skipped" && !Object.values(c.steps).some((x) => x.state === "skipped")) c.steps.check = { state: "skipped", text: o.message };
+      });
+      renderProgress();
+    }
+  }
+
+  function followJob(jobId, after) {
     return new Promise((resolve) => {
       if (state.stream) { state.stream.close(); state.stream = null; }
+      state.busy = true;
       state.streamJobId = jobId;
-      const results = {};
-      let lastSeq = after;
-      let settled = false;
-      let resuming = false;
-      let es = null;
-
+      let lastSeq = after, settled = false, es = null;
+      const track = (e) => { const n = parseInt(e.lastEventId, 10); if (!Number.isNaN(n)) lastSeq = n; };
       const finish = () => {
         if (settled) return;
         settled = true;
         if (es) es.close();
-        state.stream = null;
-        state.streamJobId = null;
-        state.resumeStream = null;
-        setLastSeenJob(jobId);
-        resolve(results);
+        state.stream = null; state.streamJobId = null; state.busy = false;
+        store.set(LAST_SEEN_KEY, jobId);
+        if (state.progress) {
+          state.progress.done = true;
+          $("#btn-stop").hidden = true;
+          const back = $("#btn-prog-back");
+          back.hidden = !state.progress.labels.itemKey;
+          back.textContent = `Back to ${state.progress.labels.title || "item"}`;
+        }
+        resolve();
       };
-
-      const track = (e) => {
-        const n = parseInt(e.lastEventId, 10);
-        if (!Number.isNaN(n)) lastSeq = n;
-      };
-      const handle = (kind) => (e) => {
-        track(e);
-        const data = JSON.parse(e.data);
-        results[kind] = data;
-        if (onResult) onResult(kind, data);
-      };
-
       const open = () => {
         es = new EventSource(`/api/events/${encodeURIComponent(jobId)}?after=${lastSeq}`);
         state.stream = es;
-        es.addEventListener("log", (e) => { track(e); logLine(e.data); });
-        es.addEventListener("scan_result", handle("scan"));
-        es.addEventListener("purge_result", handle("purge"));
-        es.addEventListener("arr_search_result", handle("arr"));
+        es.addEventListener("log", (e) => { track(e); const pre = $("#techlog"); pre.textContent += e.data + "\n"; });
+        es.addEventListener("step", (e) => { track(e); onStep(JSON.parse(e.data)); });
+        es.addEventListener("summary", (e) => { track(e); onSummary(JSON.parse(e.data)); });
         es.addEventListener("done", (e) => { track(e); finish(); });
         es.onerror = () => {
           if (settled) return;
-          // Take over reconnection ourselves so the resume point is explicit.
-          es.close();
-          state.stream = null;
-          state.resumeStream = resume;
-          if (document.visibilityState === "visible") setTimeout(resume, 2000);
-          // Otherwise the visibilitychange handler calls resume() on return.
+          es.close(); state.stream = null;
+          const retry = async () => {
+            if (settled || state.stream) return;
+            try {
+              const st = await api("/api/status");
+              if (!st.job || st.job.id !== jobId) { toast("Lost track of the job (server restarted?)", true); finish(); return; }
+              open();
+            } catch (_) { if (document.visibilityState === "visible") setTimeout(retry, 3000); }
+          };
+          state.resume = retry;
+          if (document.visibilityState === "visible") setTimeout(retry, 2000);
         };
       };
-
-      const resume = async () => {
-        if (settled || resuming || state.stream) return;
-        resuming = true;
-        try {
-          const r = await fetch("/api/status");
-          if (r.status === 401) {
-            logLine("[WARN] Session expired. Log in again to see the job's progress; it is still running.");
-            finish();
-            return;
-          }
-          if (!r.ok) throw new Error(`status ${r.status}`);
-          const d = await r.json();
-          if (!d.job || d.job.id !== jobId) {
-            logLine("[WARN] Lost track of the job (server restarted?).");
-            finish();
-            return;
-          }
-          state.resumeStream = null;
-          open();   // replays everything after lastSeq, including `done` if it finished
-        } catch (_) {
-          // Network not back yet; retry while visible.
-          if (document.visibilityState === "visible") setTimeout(resume, 3000);
-        } finally {
-          resuming = false;
-        }
-      };
-
       open();
     });
   }
 
-  // Single place that applies result events to the UI, used by every flow
-  // (including reattaching to a job started before this page loaded).
-  function handleResult(kind, result) {
-    if (kind === "scan") {
-      state.broken = result.broken_files || [];
-      state.brokenSelected.clear();
-      renderBroken();
-    } else if (kind === "purge" && !result.dry_run) {
-      const removed = new Set(result.removed || []);
-      state.broken = state.broken.filter((b) => !removed.has(b.part_id));
-      state.brokenSelected.clear();
-      renderBroken();
-      state.pendingArr = result.pending_arr_search || 0;
-      updateArrBtn();
-    } else if (kind === "arr") {
-      state.pendingArr = result.pending_arr_search || 0;
-      updateArrBtn();
-    }
-  }
-
-  // Follow a job this page didn't start (page reloaded, or iOS discarded the
-  // tab while it was in the background).
-  const REPLAY_FINISHED_WITHIN_S = 3600;
-  async function maybeAttach(job) {
-    if (!job || state.streamJobId || state.busy) return;
-    if (!job.done) {
-      setBusy(true); setJobState("running");
-      clearResults();
-      logLine(`>> Reattached to running ${job.kind === "auto" ? "automatic" : job.kind} job.`);
-      await streamJob(job.id, handleResult, 0);
-      setBusy(false); setJobState("done");
-      return;
-    }
-    // Finished while we were away: replay it once so the outcome is visible.
-    if (job.id === getLastSeenJob()) return;
-    if (typeof job.age_s === "number" && job.age_s > REPLAY_FINISHED_WITHIN_S) {
-      setLastSeenJob(job.id);
-      return;
-    }
-    clearResults();
-    logLine(`>> Replaying ${job.kind === "auto" ? "automatic" : job.kind} job that finished while you were away.`);
-    await streamJob(job.id, handleResult, 0);
-    setJobState("done");
-  }
-
-  // ── Scan ────────────────────────────────────────────────
-  // Core scan runner (no confirmation). Returns the scan result or null on error.
-  async function runScan() {
-    const payload = buildScanPayload();
-    setBusy(true); setJobState("running");
-    clearResults();
-    const { data } = await api("/api/scan", payload);
-    if (!data.ok) { setBusy(false); setJobState("idle"); logLine(`[ERROR] ${data.error}`); return null; }
-    const results = await streamJob(data.job_id, handleResult);
-    setBusy(false); setJobState("done");
-    return results.scan || { broken_files: state.broken };
-  }
-
-  async function doScan() {
-    // When Automatic is on, the scan button runs the full chain instead.
-    if (state.auto) return doAutomatic();
-
-    const hasSelection = state.allSelected || state.selected.size > 0;
-    if (!hasSelection) {
-      logLine(`[ERROR] Select at least one ${isMovies() ? "movie" : "show"} first.`);
-      return;
-    }
-    const count = state.allSelected ? visibleItems().length : state.selected.size;
-    const proceed = count > 1
-      ? await confirmModal(
-          "Scan multiple items?",
-          `You're about to scan ${count} ${isMovies() ? "movies" : "shows"}. ` +
-          `This refreshes Plex for each and may take a while.`,
-          "Start scan")
-      : true;
-    if (!proceed) { logLine("[CANCELLED] Scan cancelled."); return; }
-    await runScan();
-  }
-
-  // ── Purge ───────────────────────────────────────────────
-  // Core purge runner (no confirmation). Returns the purge result or null.
-  async function runPurge(partIds, dry) {
-    setBusy(true); setJobState("running");
-    const { data } = await api("/api/purge", { part_ids: partIds, dry_run: dry });
-    if (!data.ok) { setBusy(false); setJobState("idle"); logLine(`[ERROR] ${data.error}`); return null; }
-    const results = await streamJob(data.job_id, handleResult);
-    setBusy(false); setJobState("done");
-    return results.purge || null;
-  }
-
-  async function doPurge() {
-    if (state.broken.length === 0) { logLine("No broken files to purge."); return; }
-    const selectedIds = [...state.brokenSelected];
-    const targetCount = selectedIds.length > 0 ? selectedIds.length : state.broken.length;
-    const partIds = selectedIds.length > 0 ? selectedIds : null;  // null = all
-    const dry = state.dryRun;
-
-    const proceed = await confirmModal(
-      dry ? "Run dry-run purge?" : "Delete files?",
-      dry
-        ? `Dry run: ${targetCount} part(s) will be reported but nothing will be deleted.`
-        : `This permanently deletes ${targetCount} file(s) from disk and removes them from Plex. This cannot be undone.`,
-      dry ? "Run dry-run" : `Delete ${targetCount}`);
-    if (!proceed) { logLine("[CANCELLED] Purge cancelled."); return; }
-    await runPurge(partIds, dry);
-  }
-
-  // ── ARR search ──────────────────────────────────────────
-  async function runArrSearch() {
-    setBusy(true); setJobState("running");
-    const { data } = await api("/api/arr-search");
-    if (!data.ok) { setBusy(false); setJobState("idle"); logLine(`[ERROR] ${data.error}`); return null; }
-    const results = await streamJob(data.job_id, handleResult);
-    setBusy(false); setJobState("done");
-    return results.arr || null;
-  }
-
-  async function doArrSearch() {
-    if (state.pendingArr === 0) { logLine("[ARR-SEARCH] Nothing to search for."); return; }
-    await runArrSearch();
-  }
-
-  // ── Automatic chain: Scan -> Purge -> Search ARR ────────
-  async function doAutomatic() {
-    const hasSelection = state.allSelected || state.selected.size > 0;
-    if (!hasSelection) {
-      logLine(`[ERROR] Select at least one ${isMovies() ? "movie" : "show"} first.`);
-      return;
-    }
-    const count = state.allSelected ? visibleItems().length : state.selected.size;
-    const dry = state.dryRun;
-
-    // One upfront confirmation, then run all steps unattended.
-    const body = dry
-      ? `Automatic (dry run): scan ${count} ${isMovies() ? "movie(s)" : "show(s)"}, then report what would be purged. ` +
-        `Nothing is deleted and no ARR search runs in dry-run mode.`
-      : `Automatic: scan ${count} ${isMovies() ? "movie(s)" : "show(s)"}, then DELETE every broken file found and ` +
-        `remove it from Plex, then trigger Radarr/Sonarr monitoring + search. This runs with no further prompts ` +
-        `and cannot be undone.`;
-    const proceed = await confirmModal(
-      dry ? "Run automatic (dry run)?" : "Run automatic sequence?",
-      body,
-      dry ? "Run dry-run" : "Run all 3 steps");
-    if (!proceed) { logLine("[CANCELLED] Automatic run cancelled."); return; }
-
-    // The whole chain runs server-side as one job, so it completes even if
-    // this page is backgrounded, reloaded or closed. We just watch it.
-    setBusy(true); setJobState("running");
-    clearResults();
-    const { data } = await api("/api/auto", { ...buildScanPayload(), dry_run: dry });
-    if (!data.ok) { setBusy(false); setJobState("idle"); logLine(`[ERROR] ${data.error}`); return; }
-    await streamJob(data.job_id, handleResult);
-    setBusy(false); setJobState("done");
-  }
-
-  // ── Cancel ──────────────────────────────────────────────
-  async function doCancel() {
-    await api("/api/cancel");
-    logLine("[INFO] Cancel requested…");
-  }
-
-  // ── Results rendering ───────────────────────────────────
-  function clearResults() {
-    state.broken = [];
-    state.brokenSelected.clear();
-    renderBroken();
-  }
-
-  function renderBroken() {
-    el.brokenSelectAll.checked = false;
-    if (!state.broken.length) {
-      el.brokenList.innerHTML = `<div class="empty">No unavailable parts found.</div>`;
-      el.brokenCount.textContent = "0 parts";
-      updatePurgeBtn();
-      return;
-    }
-    const frag = document.createDocumentFragment();
-    for (const b of state.broken) {
-      const row = document.createElement("label");
-      row.className = "broken-row";
-      row.innerHTML = `
-        <input type="checkbox" data-part="${escapeHtml(b.part_id)}" ${state.brokenSelected.has(b.part_id) ? "checked" : ""} />
-        <span class="broken-row__body">
-          <span class="broken-row__label">${escapeHtml(b.label)}</span>
-          <span class="broken-row__path">${escapeHtml(b.file_path)}</span>
-        </span>`;
-      const cb = row.querySelector("input");
-      cb.addEventListener("change", () => {
-        if (cb.checked) state.brokenSelected.add(b.part_id); else state.brokenSelected.delete(b.part_id);
-        updateBrokenCount();
-      });
-      frag.appendChild(row);
-    }
-    el.brokenList.innerHTML = "";
-    el.brokenList.appendChild(frag);
-    updateBrokenCount();
-    updatePurgeBtn();
-  }
-
-  function updateBrokenCount() {
-    const sel = state.brokenSelected.size;
-    el.brokenCount.textContent = sel > 0
-      ? `${sel} of ${state.broken.length} selected`
-      : `${state.broken.length} part(s)`;
-  }
-
-  el.brokenSelectAll.addEventListener("change", () => {
-    state.brokenSelected.clear();
-    if (el.brokenSelectAll.checked) state.broken.forEach((b) => state.brokenSelected.add(b.part_id));
-    renderBroken();
-    el.brokenSelectAll.checked = state.brokenSelected.size > 0;
+  $("#btn-stop").addEventListener("click", async () => {
+    $("#btn-stop").disabled = true;
+    try { await api("/api/cancel", {}); toast("Stopping after the current file."); } catch (e) { toast(e.message, true); }
+  });
+  $("#btn-prog-back").addEventListener("click", () => {
+    const key = state.progress?.labels.itemKey;
+    if (!key) { location.hash = "#library"; return; }
+    state.item = null;              // force a fresh check
+    if (location.hash === `#item/${key}`) route(); else location.hash = `#item/${key}`;
   });
 
-  // ── Dry-run toggle ──────────────────────────────────────
-  function applyDryRun() {
-    el.dryToggle.checked = state.dryRun;
-    el.dryLabel.textContent = state.dryRun ? "Dry run ON" : "Dry run";
-    updateScanBtnLabel();
-    el.btnPurge.textContent = state.dryRun ? "Purge (dry run)" : "Purge broken files";
+  // ── Activity ───────────────────────────────────────────────────────
+  let activityEntries = [];
+  let activityFilter = "all";
+  async function loadActivity() {
+    $("#activity-list").innerHTML = `<div class="empty">Loading…</div>`;
+    try {
+      activityEntries = (await api("/api/activity")).entries;
+      renderActivity();
+    } catch (e) { $("#activity-list").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
   }
-  el.dryToggle.addEventListener("change", () => { state.dryRun = el.dryToggle.checked; applyDryRun(); });
+  $$("#act-filters [data-filter]").forEach((b) => b.addEventListener("click", () => {
+    activityFilter = b.dataset.filter;
+    $$("#act-filters [data-filter]").forEach((x) => x.classList.toggle("is-on", x === b));
+    renderActivity();
+  }));
 
-  // ── Automatic toggle ────────────────────────────────────
-  function updateScanBtnLabel() {
-    if (state.auto) {
-      el.btnScan.textContent = state.dryRun ? "Run automatic (dry run)" : "Run automatic";
-    } else {
-      el.btnScan.textContent = "Scan for broken files";
-    }
+  const showName = (t) => (t || "").replace(/\s+S\d{2}E\d{2}.*$/, "");
+  function batchSummary(entries) {
+    const files = entries.filter((e) => e.plex_result !== "arr follow-up");
+    const arr = entries.filter((e) => e.plex_result === "arr follow-up");
+    const dry = files.length && files.every((e) => e.dry_run);
+    const removed = files.filter((e) => e.plex_result === "deleted").length;
+    const wouldRemove = files.filter((e) => (e.plex_result || "").startsWith("DRY")).length;
+    const skipped = files.filter((e) => (e.plex_result || "").startsWith("skipped")).length;
+    const errors = files.filter((e) => e.error).length;
+    const kind = dry ? "practice" : removed ? "removed" : "skipped";
+    const names = [...new Set(files.map((e) => showName(e.item_title)).filter(Boolean))];
+    const title = names.length > 1 ? `${names[0]} and ${plural(names.length - 1, "other")}` : (names[0] || "Removal");
+    const bits = [];
+    if (dry) bits.push(`Practice run: would remove ${plural(wouldRemove, "missing file")}.`);
+    else if (removed) bits.push(`Removed ${plural(removed, "missing file")}.`);
+    if (skipped) bits.push(`Left ${plural(skipped, "file")} alone after re-checking.`);
+    if (errors) bits.push(`${plural(errors, "error")}.`);
+    arr.forEach((a) => a.arr_action && bits.push(a.arr_action + "."));
+    return { kind, title, detail: bits.join(" "), files, ts: entries[0].ts, count: dry ? wouldRemove : removed || skipped };
   }
-  function applyAuto() {
-    el.autoToggle.checked = state.auto;
-    updateScanBtnLabel();
+  function dayLabel(d) {
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const day = new Date(d); day.setHours(0, 0, 0, 0);
+    const diff = Math.round((today - day) / 86400000);
+    if (diff === 0) return "TODAY";
+    if (diff === 1) return "YESTERDAY";
+    return d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" }).toUpperCase();
   }
-  el.autoToggle.addEventListener("change", () => { state.auto = el.autoToggle.checked; applyAuto(); });
-
-  // ── Confirm modal ───────────────────────────────────────
-  function confirmModal(title, body, confirmLabel) {
-    return new Promise((resolve) => {
-      el.modalTitle.textContent = title;
-      el.modalBody.textContent = body;
-      el.modalConfirm.textContent = confirmLabel || "Confirm";
-      el.modalBackdrop.hidden = false;
-      const onConfirm = () => { cleanup(); resolve(true); };
-      const onCancel = () => { cleanup(); resolve(false); };
-      const onKey = (e) => { if (e.key === "Escape") onCancel(); if (e.key === "Enter") onConfirm(); };
-      function cleanup() {
-        el.modalBackdrop.hidden = true;
-        el.modalConfirm.removeEventListener("click", onConfirm);
-        el.modalCancel.removeEventListener("click", onCancel);
-        document.removeEventListener("keydown", onKey);
-      }
-      el.modalConfirm.addEventListener("click", onConfirm);
-      el.modalCancel.addEventListener("click", onCancel);
-      document.addEventListener("keydown", onKey);
-      el.modalConfirm.focus();
+  function renderActivity() {
+    const batches = new Map();
+    activityEntries.forEach((e) => { if (!batches.has(e.batch_id)) batches.set(e.batch_id, []); batches.get(e.batch_id).push(e); });
+    const list = [...batches.values()].map(batchSummary).filter((b) => activityFilter === "all" || b.kind === activityFilter);
+    if (!list.length) { $("#activity-list").innerHTML = `<div class="empty">No activity yet.</div>`; return; }
+    let lastDay = null, html = "";
+    list.forEach((b) => {
+      const d = new Date(b.ts);
+      const label = dayLabel(d);
+      if (label !== lastDay) { html += `<span class="day">${label}</span>`; lastDay = label; }
+      const glyph = b.kind === "skipped" ? "!" : String(b.count);
+      const lines = b.files.map((f) => `<li>${esc(f.item_title || "")}: ${esc(f.error || f.plex_result || "")}${f.disk_action && f.disk_action !== "none" ? ` · ${esc(f.disk_action)}` : ""}</li>`).join("");
+      html += `<article class="act"><span class="act__icon act__icon--${b.kind}">${esc(glyph)}</span>
+        <div class="act__body"><div class="act__top"><span class="act__title">${esc(b.title)}</span>
+        <span class="act__time">${d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span></div>
+        <span class="act__detail">${esc(b.detail)}</span>
+        <details><summary>Details</summary><ul class="act__lines">${lines}</ul></details></div></article>`;
     });
+    $("#activity-list").innerHTML = html;
   }
+  $("#btn-export").addEventListener("click", () => {
+    const cols = ["ts", "batch_id", "dry_run", "library", "item_title", "rating_key", "media_id", "classification",
+      "disk_action", "plex_result", "arr_action", "http_status", "error", "part_paths", "link_targets"];
+    const q = (v) => `"${String(Array.isArray(v) ? v.join(" | ") : v ?? "").replace(/"/g, '""')}"`;
+    const csv = [cols.join(",")].concat(activityEntries.map((e) => cols.map((c) => q(e[c])).join(","))).join("\n");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+    a.download = `pum-activity-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
 
-  // ── Status polling + reconnect (connection pill) ────────
-  function applyConnState(connected) {
-    el.connPill.className = "pill " + (connected ? "pill--ok" : "pill--bad pill--action");
-    el.connText.textContent = connected ? "Connected" : "Disconnected";
-    el.connPill.title = connected ? "Connected to Plex" : "Disconnected — tap to reconnect";
+  // ── Settings / status ──────────────────────────────────────────────
+  let lastStatus = null;
+  function renderSettings() {
+    const s = lastStatus;
+    $("#set-plex").textContent = s ? (s.connected ? "Connected" : `Offline${s.connection_error ? ": " + s.connection_error : ""}`) : "…";
+    $("#set-safety").textContent = s?.safety
+      ? (s.safety.ok ? `Active · link targets checked via ${s.safety.source === "infinidysk_db" ? "InfiniDysk database (read-only)" : s.safety.source}` : `Removal disabled: ${s.safety.error}`)
+      : "…";
   }
-
+  function applyConn(ok, err) {
+    const pill = $("#conn-pill");
+    pill.className = "pill " + (ok ? "pill--ok" : "pill--bad");
+    $("#conn-text").textContent = ok ? "Plex connected" : "Plex offline";
+    $("#lib-conn").textContent = ok ? "Plex connected" : "Plex offline";
+    pill.title = ok ? "" : (err || "Tap to reconnect");
+  }
   async function refreshStatus() {
     try {
-      const r = await fetch("/api/status");
-      if (!r.ok) return;
-      const d = await r.json();
-      // Don't stomp on the pill while a manual reconnect is in flight.
-      if (!el.connPill.disabled) applyConnState(!!d.connected);
-      if (typeof d.pending_arr_search === "number" && !state.busy) {
-        state.pendingArr = d.pending_arr_search; updateArrBtn();
-      }
-      maybeAttach(d.job);
+      lastStatus = await api("/api/status");
+      applyConn(lastStatus.connected, lastStatus.connection_error);
+      renderSettings();
+      maybeAttach(lastStatus.job);
     } catch (_) {}
   }
-
-  // Returning to the page (app switch on iOS, tab switch, bfcache restore):
-  // resume a dropped stream, or pick up a job started/finished while away.
-  function onPageReturn() {
-    if (document.visibilityState !== "visible") return;
-    if (state.resumeStream) state.resumeStream();
+  async function reconnect() {
+    try { const r = await api("/api/reconnect", {}); applyConn(r.connected, r.connection_error); toast(r.connected ? "Reconnected to Plex." : "Still can't reach Plex.", !r.connected); }
+    catch (e) { toast(e.message, true); }
     refreshStatus();
   }
-  document.addEventListener("visibilitychange", onPageReturn);
-  window.addEventListener("pageshow", onPageReturn);
+  $("#btn-reconnect").addEventListener("click", reconnect);
+  $("#conn-pill").addEventListener("click", reconnect);
 
-  // Tapping the pill while disconnected forces a fresh Plex connection attempt.
-  async function doReconnect() {
-    if (el.connPill.disabled) return;
-    el.connPill.disabled = true;
-    el.connText.textContent = "Reconnecting…";
-    logLine("[INFO] Attempting to reconnect to Plex…");
-    try {
-      const { data } = await api("/api/reconnect");
-      const connected = !!(data && data.connected);
-      applyConnState(connected);
-      if (connected) {
-        logLine("[OK] Reconnected to Plex.");
-        // Reload the current library now that we're back.
-        loadLibrary();
-      } else {
-        logLine(`[ERROR] Reconnect failed: ${(data && data.connection_error) || "Plex still unreachable."}`);
-      }
-    } catch (e) {
-      applyConnState(false);
-      logLine("[ERROR] Reconnect request failed.");
-    } finally {
-      el.connPill.disabled = false;
-    }
+  // Follow a remove job this page did not start (reload, or iOS dropped the tab).
+  async function maybeAttach(job) {
+    // Only a job that is still running takes over the screen; finished runs are in Activity.
+    if (!job || job.kind !== "remove" || job.done || state.streamJobId) return;
+    const labels = store.get(LABELS_KEY, {})[job.id] || { title: "", items: [], redownload: false, dryRun: false };
+    beginProgress(job.id, labels);
+    location.hash = "#progress";
+    await followJob(job.id, 0);
   }
-  el.connPill.addEventListener("click", () => {
-    // Only meaningful when disconnected; a connected pill click re-verifies too.
-    doReconnect();
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    if (state.resume && !state.stream && state.streamJobId) state.resume();
+    else refreshStatus();
   });
 
-  // ── Utils ───────────────────────────────────────────────
-  function escapeHtml(s) {
-    return String(s).replace(/[&<>"']/g, (c) =>
-      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  }
-
-  // ── Wire up & init ──────────────────────────────────────
-  el.segTv.addEventListener("click", () => setMediaType("show"));
-  el.segMovies.addEventListener("click", () => setMediaType("movie"));
-  el.btnScan.addEventListener("click", doScan);
-  el.btnPurge.addEventListener("click", doPurge);
-  if (el.btnArr) el.btnArr.addEventListener("click", doArrSearch);
-  el.btnCancel.addEventListener("click", doCancel);
-  el.btnClearLog.addEventListener("click", () => { el.log.innerHTML = ""; });
-
-  state.dryRun = DEFAULT_DRY;
-  applyDryRun();
-  applyAuto();
-  setMediaType(DEFAULT_TYPE);
-  setJobState("idle");
+  // ── Boot ───────────────────────────────────────────────────────────
+  state.practice = store.get(PRACTICE_KEY, appEl.dataset.defaultDryRun !== "false");
+  applyPractice();
+  renderTypeChips();
+  route();
   refreshStatus();
-  setInterval(refreshStatus, 20000);
 })();

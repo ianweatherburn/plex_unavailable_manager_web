@@ -1,188 +1,128 @@
-# Plex Unavailable Manager — Web Edition
+# Plex Unavailable Manager — Web Edition (v3)
 
-A web-friendly (desktop and mobile) rewrite of the original Textual TUI tool. It
-finds unavailable / missing media in your Plex libraries, removes the broken
-files and symlinks from disk, purges the dead entries from Plex, and triggers a
-Radarr/Sonarr rescan + search so the media gets re-grabbed.
-
-The core Plex/Radarr/Sonarr logic is carried over from the original TUI
-unchanged. Only the interface layer was rebuilt for the browser.
+Finds missing files in Plex, removes the broken symlinks behind them **safely**, clears the dead
+versions from Plex, and asks Radarr/Sonarr to re-download them. Built for a Plex library of
+symlinks into an InfiniDysk/NZBDav WebDAV mount. Works on desktop and as an iPhone home-screen app.
 
 ---
 
 ## How it works
 
-1. **Connect** to Plex and list your Movie / TV libraries (filtered by the
-   allow-lists in your `.env`).
-2. **Select** one or more movies, or a show and a season (or all).
-3. **Scan** — optionally refresh the Plex library, wait for Plex to go idle, then
-   check each part. Anything Plex reports as unavailable, unreadable, missing, or
-   inaccessible is listed.
-4. **Purge** — delete the offending file/symlink from disk and remove the dead
-   entry from the Plex database. A **dry-run** mode reports what would happen
-   without changing anything.
-5. **Search ARR** — look the title up in the matching Radarr/Sonarr instance,
-   rescan it (so *arr sees the file is gone), mark it monitored (the movie, or
-   only the purged season(s) of a show), then trigger that item's search so it
-   re-downloads.
+1. **Browse** your Shows and Movies libraries as posters, or search.
+2. **Open** a show or movie. Its files are checked on the spot (a few seconds): every version of
+   every episode is shown as *Plays fine*, *Missing* or *Needs a manual look*.
+3. **Tick** the missing files you want gone (or **Select all missing**). Good copies beside them are
+   never selectable. **Fix automatically** ticks everything that is safely removable for you.
+4. **Review** the sheet: what goes, what stays, and anything that would leave Plex entirely (that
+   needs a checkbox). Choose whether Radarr/Sonarr should re-download. Tap **Remove**.
+5. **Watch** each episode go through *confirm missing → remove broken link → clear from Plex →
+   re-download*. The raw log is still there under *Technical log*.
+6. **Activity** lists every run from the audit log, practice runs included, with CSV export.
 
-### Automatic mode
+**Practice mode** (Settings) runs the whole flow without changing anything; a banner shows while it
+is on. It starts on (`DEFAULT_DRY_RUN=true`).
 
-The **Automatic?** toggle in the actions bar chains all three steps. With it on,
-the main button becomes "Run automatic" and performs Scan → Purge → Search ARR
-in sequence after a single confirmation. It respects the dry-run switch: in
-dry-run it scans and reports what would be purged, then stops (no deletion, no
-search). With dry-run off it asks once, then runs all three unattended. The
-chain stops early and explains why if the scan finds nothing, the purge removes
-nothing, or no Radarr/Sonarr match is found.
+---
 
-Long operations stream their progress live to the browser over Server-Sent
-Events, so you see the same running log the TUI showed.
+## Safety rules
+
+- The only file the app ever deletes is a **symlink inside `LIBRARY_ROOTS`** whose target InfiniDysk
+  confirms is gone. Regular files, folders and live links are refused, and every check is repeated
+  at the moment of removal.
+- **Nothing on InfiniDysk is ever written.** Its database is opened read-only, the rclone mount is
+  not mounted into the container, library roots that overlap it are refused at startup, and the
+  optional WebDAV source can only list folders.
+- Plex is called through an allow-list: `GET`, plus `DELETE` of a single media version. Deleting a
+  whole movie, show, season or episode is impossible from any code path.
+- Before removal each selected version is re-read from Plex with `checkFiles=1` and re-checked on
+  disk. If Plex and the disk disagree (Plex says missing, disk has a real file), it is left alone.
+- A removal batch must be confirmed, and if any item would lose its last file the "leaves Plex"
+  acknowledgement must be ticked. The server enforces both.
+- Every step is written to an append-only audit log (`/config/audit.db`).
 
 ---
 
 ## Architecture
 
 ```
-core/        Plex + Radarr/Sonarr logic (carried over from the TUI, unchanged)
-models/      Plain dataclasses
+core/safety/   fs_guard (disk checks + the only unlink), target_index (InfiniDysk DB / WebDAV /
+               scandir), classification, inspector (on-request check), plex_guard (allow-listed
+               Plex client), executor (ordered removal), audit (append-only log)
+core/          Radarr/Sonarr handler and Pushover (carried over from v2), plexapi wrapper
 app/
-  main.py        FastAPI app: routes, auth, SSE event stream
-  job_manager.py Orchestration + in-memory state (ports the TUI mixins)
-  auth.py        Single-password session-cookie gate
+  main.py        FastAPI routes, auth, SSE event stream, image proxy
+  job_manager.py Check, remove jobs, Radarr/Sonarr follow-up
   templates/     Jinja2 HTML (base, login, index)
-  static/        app.css, app.js
-Dockerfile, docker-compose.yml, .env.example
+  static/        app.css, app.js (vanilla JS, no build step)
+tests/         pytest suite for the safety core
 ```
 
-- **Backend:** FastAPI + Uvicorn (Python 3.12). The core methods were already
-  `async`, so they dropped in directly.
-- **Streaming:** Server-Sent Events. Each scan/purge/search runs as a background
-  job with its own event queue; the browser subscribes to `/api/events/{job_id}`.
-- **State:** in-memory, single worker, single user — the same scope as the
-  original tool. No database.
-
-### A note on the front-end stack
-
-The plan called for HTMX + Alpine + Tailwind. In practice the interactions here
-(live SSE log, cancel button, patching the results list as items are purged,
-confirm modals) came out cleaner and dependency-free as a single ~400-line
-vanilla-JS file (`app/static/app.js`) with hand-written CSS (`app/static/app.css`).
-There is **no build step and no Node** — the trade-off for HTMX/Alpine would have
-been more moving parts for less control over the streaming UI. If you'd rather
-have the HTMX/Alpine version, that swap is contained entirely within
-`templates/index.html` and the two static files; nothing in the backend changes.
+Posters and stills are fetched through `/api/image`, so the Plex token never reaches the browser.
 
 ---
 
-## Post-purge Radarr/Sonarr sequence
+## Post-removal Radarr/Sonarr sequence
 
-When an ARR search runs after a purge (via the **Search ARR** button, or
-automatically when `SEARCH_AFTER_PURGE_MODE=all`), each affected item goes
-through three steps:
+Unchanged from v2. For each affected movie or show:
 
-1. **Rescan** (`RefreshMovie` / `RescanSeries`) so *arr notices the file is gone.
-   This runs immediately after the purge regardless of search mode. The app
-   captures the rescan command id and, before searching, **waits for that
-   rescan to actually complete** (polling the *arr command status). The wait is
-   bounded by `ARR_RESCAN_TIMEOUT`; for shows that ceiling is scaled by the
-   season count (factor `1 + (seasons - 1) * 0.5`, capped by
-   `ARR_RESCAN_TIMEOUT_MAX`), because a `RescanSeries` re-reads the whole series
-   and more seasons take longer. This avoids searching before *arr has finished
-   re-reading the disk and marked the files missing. On timeout it searches
-   anyway and logs a warning.
-2. **Monitor** — the movie is set monitored; for a show, only the season(s) you
-   actually purged from are set monitored, **and the specific purged episodes are
-   set monitored too** (Sonarr's season-level monitoring does not flip existing
-   episodes, and `SeasonSearch` only grabs monitored episodes, so the episodes
-   must be monitored explicitly). Both changes are read back and verified.
-3. **Search** (`MoviesSearch` for movies, per-season `SeasonSearch` for shows)
-   to re-grab exactly what was removed.
+1. **Rescan** (`RefreshMovie` / `RescanSeries`) and wait for it to complete (bounded by
+   `ARR_RESCAN_TIMEOUT`, scaled by season count for shows, capped by `ARR_RESCAN_TIMEOUT_MAX`).
+   For shows, verify Sonarr now reports the removed episodes as missing; re-rescan if not.
+2. **Monitor** the movie, or only the affected seasons and the specific removed episodes.
+3. **Search** (`MoviesSearch`, or `SeasonSearch` per affected season).
 
-Note: this is a Radarr/Sonarr re-download flow, not a Plex action. Plex is
-already up to date after the purge, which removed the dead entry from Plex's
-database directly.
+A failure here is logged and audited; it never undoes a removal.
 
 ---
 
-## Prerequisites
+## Volumes and permissions
 
-- A Linux server with Docker and the Docker Compose plugin.
-- Network reachability from that server to your Plex and *arr instances.
-- The media files must be reachable **at the same paths Plex reports** (see the
-  critical warning below).
+| Container path | Mode | What |
+|---|---|---|
+| `/mnt/plex` | read-write | Plex library folders with the symlinks. Same path Plex reports (or set `PATH_MAP`). |
+| `/infinidysk` | read-only | InfiniDysk appdata (`db.sqlite` and its WAL). |
+| `/config` | read-write | Audit log. |
 
----
+Set `PUID`/`PGID` to the owner of the symlinks under `/mnt/plex`
+(`stat -c '%u %g' /mnt/plex/shows`).
 
-## ⚠️ Critical: media volume paths
-
-Purge deletes files with `os.remove()` using the **exact path Plex reports for
-each part**. The container must therefore see your media at the **same absolute
-path Plex uses**.
-
-Example: if Plex reports files under `/data/media/Movies/Title (2020)/file.mkv`,
-then inside the container that path must resolve to the same file. In
-`docker-compose.yml`:
-
-```yaml
-volumes:
-  - "/mnt/storage/media:/data/media"   # host_path : container_path_matching_plex
-```
-
-If the paths don't line up, scan still works but purge will log
-"path already gone" and won't remove the broken files or symlinks.
-
-The container also needs permission to **delete** those files. Set `PUID`/`PGID`
-in `.env` to the user/group that owns the media on the host (`id -u`, `id -g`).
+Library parts outside `LIBRARY_ROOTS` (for example `/media/videos`) are shown as *Needs a manual
+look* and never touched. Add the folder to `LIBRARY_ROOTS` and the compose volumes if you want them
+handled.
 
 ---
 
 ## Security posture
 
-This app holds your Plex token and *arr API keys and can delete files. Treat it
-accordingly:
+This app holds your Plex token and *arr API keys and can remove symlinks. Treat it accordingly:
 
-- It is gated by a single password (`APP_PASSWORD`) over a signed session cookie.
-  That stops casual access on your LAN. It is **not** a hardened auth system.
-- **Do not expose it directly to the internet.** Keep it on your LAN, or put it
-  behind a reverse proxy that adds TLS and its own authentication.
+- It is gated by a single password (`APP_PASSWORD`) over a signed session cookie. That stops casual
+  access on your LAN. It is **not** a hardened auth system.
+- **Do not expose it directly to the internet.** Keep it on your LAN, or put it behind a reverse
+  proxy that adds TLS and its own authentication (TLS also enables offline caching on iPhone).
 - `.env` holds all secrets and is git-ignored. Never commit it.
-- Start with `DEFAULT_DRY_RUN=true` until you've confirmed it behaves as expected.
 
 ---
 
 ## Configuration
 
-All configuration is via environment variables, supplied through `.env`.
-
-```bash
-cp .env.example .env
-# then edit .env
-```
-
-Generate a session secret so logins survive restarts:
-
-```bash
-python -c "import os; print(os.urandom(32).hex())"
-```
-
-Every variable is documented inline in `.env.example`. The important ones:
+All configuration is via environment variables in `.env` (`cp .env.example .env`). Every variable is
+documented inline in `.env.example`. The important ones:
 
 | Variable | Purpose |
 |---|---|
-| `APP_PASSWORD` | Password to access the web UI. Set a strong one. |
-| `SESSION_SECRET` | Signs session cookies. Set it so logins persist across restarts. |
+| `APP_PASSWORD`, `SESSION_SECRET` | Web UI password and cookie signing secret. |
 | `PLEX_URL`, `PLEX_TOKEN` | Your Plex server and auth token. |
+| `LIBRARY_ROOTS` | Folders holding the Plex symlinks (default `/mnt/plex`). |
+| `TARGET_MOUNT_PREFIX` | Where the symlinks point (`/mnt/remote/nzbdav`); protected. |
+| `TARGET_SOURCE` | `infinidysk_db` (default), `webdav` or `scandir`. |
+| `INFINIDYSK_APPDATA`, `INFINIDYSK_DB` | InfiniDysk appdata on the host / inside the container. |
 | `RADARR_URL` / `RADARR_API_KEY` (+ `4K`, `SONARR…`) | *arr instances. Leave blank if unused. |
-| `MOVIE_LIBRARIES`, `TV_LIBRARIES` | Plex library names to include. |
-| `LIBRARY_MAPPINGS` | Maps each library to an *arr instance. |
-| `DEFAULT_DRY_RUN` | Start with dry-run on (recommended). |
-| `SEARCH_AFTER_PURGE_MODE` | `off` / `manual` / `all`. |
-| `ARR_RESCAN_TIMEOUT` | Max seconds to wait for a rescan to finish before searching (default 120; bounded wait). |
-| `ARR_RESCAN_TIMEOUT_MAX` | Cap for the per-show scaled rescan wait (default 600; shows scale by season count, 0 disables the cap). |
-| `PUSHOVER_USER_KEY`, `PUSHOVER_APP_TOKEN` | Optional. If both set, a Pushover summary is sent after each post-purge rescan. |
-| `MEDIA_HOST_PATH`, `MEDIA_CONTAINER_PATH` | The volume mapping (see warning above). |
-| `PUID`, `PGID` | Owner of your media, so the container can delete it. |
+| `MOVIE_LIBRARIES`, `TV_LIBRARIES`, `LIBRARY_MAPPINGS` | Which Plex libraries, and their *arr instance. |
+| `DEFAULT_DRY_RUN` | Practice mode on by default (recommended). |
+| `SEARCH_AFTER_PURGE_MODE` | `off` hides the re-download switch. |
+| `PUSHOVER_USER_KEY`, `PUSHOVER_APP_TOKEN` | Optional rescan summaries. |
+| `PORT`, `PUID`, `PGID` | Host port (default 33400) and the symlinks' owner. |
 
 ---
 
@@ -195,7 +135,7 @@ docker compose up -d --build
 # watch the logs
 docker compose logs -f
 
-# the UI is now at http://<server-ip>:8080  (or your PORT)
+# the UI is now at http://<server-ip>:33400  (or your PORT)
 ```
 
 To update after pulling new code:
@@ -220,9 +160,8 @@ cp .env.example .env     # fill it in
 ./run-dev.sh             # creates a venv, installs deps, starts with autoreload
 ```
 
-Then open http://localhost:8080. Note: purge only works locally if your Mac can
-see the media at the same paths Plex reports — usually you'll just use dry-run
-when developing.
+Then open http://localhost:8080. Removal only works where the library symlinks and InfiniDysk's
+database are reachable, so on the Mac you will normally stay in practice mode.
 
 ---
 
@@ -303,28 +242,51 @@ Your `.env` on the server is local to the server and is never overwritten by
 
 ## Troubleshooting
 
-- **"Disconnected" in the header / can't load libraries** — check `PLEX_URL`
-  (use the LAN IP, not `localhost`, since `localhost` is the container itself)
-  and `PLEX_TOKEN`. The startup log and the on-page banner will say what's wrong.
-- **Purge says "path already gone" for everything** — your media volume mapping
-  doesn't match the paths Plex reports. Fix the `volumes` line in
-  `docker-compose.yml`.
-- **Files won't delete (permission denied)** — `PUID`/`PGID` don't match the
-  owner of the media on the host.
+- **"Plex offline"** — check `PLEX_URL` (use the LAN IP, not `localhost`, since `localhost` is the
+  container itself) and `PLEX_TOKEN`. Tap the pill to reconnect.
+- **"Removal is disabled: library root … overlaps protected tree …"** — `LIBRARY_ROOTS` includes the
+  rclone mount or InfiniDysk's appdata. Point it at the Plex library folders only (`/mnt/plex`).
+- **"Can't read InfiniDysk"** — the appdata folder is not mounted at `/infinidysk`, or the database
+  holds fewer than `INFINIDYSK_MIN_ITEMS` items. The app refuses to guess.
+- **Every file shows "Can't verify · outside_roots"** — Plex reports paths the container doesn't
+  see. Mount the library at the same path, or set `PATH_MAP`.
+- **"refusing: not a symlink" / "permission denied" on removal** — `PUID`/`PGID` don't own the
+  symlinks under `/mnt/plex`, or the path is a real file (which is never removed).
 - **Logged out after every restart** — set a fixed `SESSION_SECRET` in `.env`.
-- **ARR search does nothing** — confirm the instance URL/key and that
-  `LIBRARY_MAPPINGS` points each library at the right instance.
+- **Radarr/Sonarr didn't search** — confirm the instance URL/key and that `LIBRARY_MAPPINGS` points
+  each library at the right instance; the activity entry says what happened.
 
 ---
 
-## Differences from the original TUI
+## What changed in v3
 
-- Interface rebuilt for the browser; everything else carried over.
-- Configuration moved from `config.json` to environment variables, so secrets
-  live only in `.env` (git-ignored) rather than in a committed file.
-- Added a single-password gate, a persistent dry-run toggle, and a confirmation
-  step before multi-item scans and before any purge.
-- Post-purge ARR flow now sets the item monitored (movie, or only the purged
-  seasons of a show) before searching, so the re-download targets exactly what
-  was removed.
-- Fixed a latent import-ordering issue in the Radarr/Sonarr handler.
+- **Fast, on-request check.** Opening a movie or show checks its files: one Plex request for the
+  item, one for all its episodes, local `readlink` on the symlinks and one read-only query against
+  InfiniDysk's database. v2 called `stat()` on every file through the WebDAV/FUSE mount (5 s
+  timeout each, then a Plex `checkFiles` fallback), which is what made it slow.
+- **Safer removal.** v2 called `os.remove()` on whatever path Plex flagged, including files that
+  were merely slow or unreadable, and mounted all of `/mnt` writable. v3 only unlinks a symlink
+  inside `LIBRARY_ROOTS` whose target InfiniDysk confirms is gone, re-checked at the moment of
+  removal; never a real file; never anything on the InfiniDysk mount (which is no longer mounted).
+  Plex is called through an allow-list that permits only `GET` and the single-version
+  `DELETE /library/metadata/{id}/media/{mediaId}`.
+- **New interface.** Posters and episode stills, plain-language file status, a review sheet with
+  one confirmation (plus a checkbox when an episode or movie would leave Plex), live per-episode
+  progress, an Activity page backed by an append-only audit log, and a practice-mode banner.
+- **Automatic mode** is now "Fix automatically" on each movie or show: check, select every missing
+  file, review once, remove, then Radarr/Sonarr rescan, monitor and search.
+- **Port** defaults to 33400.
+- **Removed settings:** `SCAN_USE_LOCAL_FILECHECK`, `SCAN_FILECHECK_TIMEOUT`, `SCAN_CHECK_ZERO_BYTE`,
+  `UPDATE_LIBRARY_BEFORE_SCANNING`, `PLEX_SCAN_TIMEOUT`, `MEDIA_HOST_PATH`, `MEDIA_CONTAINER_PATH`.
+
+## Tests
+
+```bash
+pip install -r requirements.txt pytest
+python -m pytest -q
+```
+
+The suite covers the classification truth table, every refusal of the disk guard (real files, live
+links, paths outside the library roots, symlinked folders escaping into the InfiniDysk mount), the
+Plex allow-list, InfiniDysk lookups, last-version acknowledgement and dry-run having no side
+effects.

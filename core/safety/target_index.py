@@ -1,0 +1,242 @@
+"""Answer "does this symlink target exist?" without stat()-ing each file through the FUSE mount.
+
+All implementations work on *target paths as written in the symlink* (e.g. /mnt/remote/nzbdav/...).
+
+- SetTargetIndex: in-memory set (tests, and the base for bulk sources).
+- InfiniDyskDbIndex: one read-only query against InfiniDysk's SQLite DB (DavItems) -> full set.
+- WebDavIndex: one PROPFIND Depth:1 per unique target directory, straight to InfiniDysk (bypasses rclone).
+- ScandirIndex: one os.scandir per unique target directory through the FUSE mount (fallback).
+
+Lazy per-directory indices cache each directory listing for the lifetime of the index object; build a new
+index per scan.
+"""
+from __future__ import annotations
+
+import os
+import posixpath
+import re
+import sqlite3
+from typing import Protocol
+from urllib.parse import quote, unquote, urlparse
+from xml.etree import ElementTree
+
+import httpx
+
+
+class TargetIndexError(RuntimeError):
+    """The existence source is unavailable or untrustworthy. Callers must treat targets as UNKNOWN."""
+
+
+class TargetIndex(Protocol):
+    def exists(self, target: str) -> bool:
+        """True if the target is currently served. Raises TargetIndexError if it cannot tell."""
+
+    def confirm_absent(self, target: str) -> bool:
+        """Fresh, uncached re-check used immediately before a destructive action."""
+
+
+def _norm(p: str) -> str:
+    return posixpath.normpath(p)
+
+
+class SetTargetIndex:
+    def __init__(self, existing: set[str] | frozenset[str]):
+        self._paths = frozenset(_norm(p) for p in existing)
+
+    def __len__(self) -> int:
+        return len(self._paths)
+
+    def exists(self, target: str) -> bool:
+        return _norm(target) in self._paths
+
+    def confirm_absent(self, target: str) -> bool:
+        return not self.exists(target)
+
+
+class InfiniDyskDbIndex:
+    """Bulk index from InfiniDysk's SQLite DB (`<appdata>/db.sqlite`), opened strictly read-only.
+
+    Schema (from infinidysk-link.sh): table `DavItems` with `Id` (GUID, EF Core text, usually upper case),
+    `Path` (virtual path, e.g. "/content/shows/Release/file.mkv"), `Name`, `Type` (2 = UsenetFile).
+
+    Symlink targets take one of two forms under the mount prefix:
+      stable:  {mount}/.ids/a/b/c/d/e/<guid>   (first five GUID chars as directories)
+      content: {mount}/content/<library>/<release>/<file>
+    Anything else under the mount, a malformed .ids path, or a path outside the mount raises
+    TargetIndexError, which classifies the link as UNVERIFIABLE (blocked).
+
+    Safety: no `Type` filter is applied. A link must never be called dangling because its target is a
+    row of an unexpected type; a false "exists" only blocks a delete, a false "absent" would remove a
+    valid link.
+    """
+
+    GUID = re.compile(r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
+
+    def __init__(self, db_path: str, mount_prefix: str, min_expected: int = 100):
+        db_path = db_path.rstrip("/")
+        self.db_path = db_path if not os.path.isdir(db_path) else os.path.join(db_path, "db.sqlite")
+        self.mount_prefix = _norm(mount_prefix)
+        self.min_expected = min_expected
+        self._ids: frozenset[str] | None = None
+        self._paths: frozenset[str] | None = None
+
+    def _connect(self) -> sqlite3.Connection:
+        if not os.path.isfile(self.db_path):
+            raise TargetIndexError(f"InfiniDysk DB not found at {self.db_path}")
+        # mode=ro: never write or create. The WAL must be visible, so mount the whole appdata dir.
+        try:
+            return sqlite3.connect(f"file:{quote(self.db_path)}?mode=ro", uri=True, timeout=5)
+        except sqlite3.Error as e:  # pragma: no cover - environment specific
+            raise TargetIndexError(f"cannot open InfiniDysk DB read-only: {e}") from e
+
+    def check_schema(self) -> None:
+        with self._connect() as conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(DavItems)")}
+        missing = {"Id", "Path"} - cols
+        if missing:
+            raise TargetIndexError(f"InfiniDysk schema changed: DavItems lacks {sorted(missing)}")
+
+    def parse(self, target: str) -> tuple[str, str]:
+        """Return ("id", guid) or ("path", virtual_path). Raises TargetIndexError for anything else."""
+        t = _norm(target)
+        if not t.startswith(self.mount_prefix + "/"):
+            raise TargetIndexError(f"target {target} is outside {self.mount_prefix}")
+        rel = t[len(self.mount_prefix):]  # starts with "/"
+        segs = rel.strip("/").split("/")
+        if segs[0] == ".ids":
+            guid = segs[-1].lower()
+            if len(segs) != 7 or not self.GUID.match(guid) or [s.lower() for s in segs[1:6]] != list(guid[:5]):
+                raise TargetIndexError(f"malformed .ids target {target}")
+            return "id", guid
+        if segs[0] == "content" and len(segs) >= 3:
+            return "path", rel
+        raise TargetIndexError(f"unrecognised target layout {target}")
+
+    def load(self) -> int:
+        self.check_schema()
+        with self._connect() as conn:
+            try:
+                rows = conn.execute("SELECT lower(Id), Path FROM DavItems").fetchall()
+            except sqlite3.Error as e:
+                raise TargetIndexError(f"InfiniDysk query failed: {e}") from e
+        if len(rows) < self.min_expected:
+            raise TargetIndexError(
+                f"InfiniDysk DB returned {len(rows)} items (< {self.min_expected}); refusing to trust it")
+        self._ids = frozenset(r[0] for r in rows if r[0])
+        self._paths = frozenset(r[1] for r in rows if r[1])
+        return len(rows)
+
+    def exists(self, target: str) -> bool:
+        kind, key = self.parse(target)
+        if self._ids is None:
+            self.load()
+        assert self._ids is not None and self._paths is not None
+        return key in (self._ids if kind == "id" else self._paths)
+
+    def confirm_absent(self, target: str) -> bool:
+        kind, key = self.parse(target)
+        sql = ("SELECT 1 FROM DavItems WHERE lower(Id) = ? LIMIT 1" if kind == "id"
+               else "SELECT 1 FROM DavItems WHERE Path = ? LIMIT 1")
+        with self._connect() as conn:
+            try:
+                row = conn.execute(sql, (key,)).fetchone()
+            except sqlite3.Error as e:
+                raise TargetIndexError(f"InfiniDysk query failed: {e}") from e
+        return row is None
+
+
+def _propfind_only(request: httpx.Request) -> None:
+    if request.method.upper() != "PROPFIND":
+        raise TargetIndexError(f"blocked WebDAV {request.method} {request.url.path}: index is read-only")
+
+
+class _DirListingIndex:
+    """Shared logic: cache one listing per directory, answer membership from it."""
+
+    def __init__(self) -> None:
+        self._cache: dict[str, frozenset[str] | None] = {}
+
+    def _list_dir(self, directory: str) -> frozenset[str] | None:
+        """Return child names, or None if the directory itself does not exist."""
+        raise NotImplementedError
+
+    def _listing(self, directory: str, fresh: bool = False) -> frozenset[str] | None:
+        if fresh or directory not in self._cache:
+            self._cache[directory] = self._list_dir(directory)
+        return self._cache[directory]
+
+    def exists(self, target: str) -> bool:
+        t = _norm(target)
+        names = self._listing(posixpath.dirname(t))
+        return names is not None and posixpath.basename(t) in names
+
+    def confirm_absent(self, target: str) -> bool:
+        t = _norm(target)
+        names = self._listing(posixpath.dirname(t), fresh=True)
+        return names is None or posixpath.basename(t) not in names
+
+
+class ScandirIndex(_DirListingIndex):
+    def __init__(self, mount_prefix: str):
+        super().__init__()
+        self.mount_prefix = _norm(mount_prefix)
+
+    def _list_dir(self, directory: str) -> frozenset[str] | None:
+        # Health check: if the mount root itself is unreadable, never report "absent".
+        try:
+            os.listdir(self.mount_prefix)
+        except OSError as e:
+            raise TargetIndexError(f"target mount {self.mount_prefix} unreadable: {e}") from e
+        try:
+            with os.scandir(directory) as it:
+                return frozenset(entry.name for entry in it)
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise TargetIndexError(f"cannot list {directory}: {e}") from e
+
+
+class WebDavIndex(_DirListingIndex):
+    """PROPFIND Depth:1 directly against InfiniDysk, bypassing rclone's VFS."""
+
+    _NS = {"d": "DAV:"}
+
+    def __init__(self, base_url: str, mount_prefix: str, client: httpx.Client | None = None,
+                 auth: tuple[str, str] | None = None):
+        super().__init__()
+        self.base_url = base_url.rstrip("/")
+        self.mount_prefix = _norm(mount_prefix)
+        self.client = client or httpx.Client(timeout=30, auth=auth)
+        # Read-only by construction: anything other than PROPFIND (e.g. a WebDAV DELETE, which InfiniDysk
+        # would honour) is rejected before it leaves the process.
+        self.client.event_hooks["request"] = [*self.client.event_hooks.get("request", []), _propfind_only]
+
+    def _url_for(self, directory: str) -> str:
+        d = _norm(directory)
+        if d != self.mount_prefix and not d.startswith(self.mount_prefix + "/"):
+            raise TargetIndexError(f"{directory} is outside {self.mount_prefix}")
+        rel = posixpath.relpath(d, self.mount_prefix)
+        rel = "" if rel == "." else rel
+        return f"{self.base_url}/{quote(rel)}/".replace("//", "/").replace(":/", "://", 1)
+
+    def _list_dir(self, directory: str) -> frozenset[str] | None:
+        url = self._url_for(directory)
+        try:
+            resp = self.client.request("PROPFIND", url, headers={"Depth": "1"})
+        except httpx.HTTPError as e:
+            raise TargetIndexError(f"WebDAV unreachable: {e}") from e
+        if resp.status_code == 404:
+            return None
+        if resp.status_code != 207:
+            raise TargetIndexError(f"PROPFIND {url} -> HTTP {resp.status_code}")
+        try:
+            root = ElementTree.fromstring(resp.content)
+        except ElementTree.ParseError as e:
+            raise TargetIndexError(f"bad PROPFIND XML from {url}: {e}") from e
+        self_path = urlparse(url).path.rstrip("/")
+        names: set[str] = set()
+        for href in root.iterfind("d:response/d:href", self._NS):
+            path = unquote(urlparse(href.text or "").path).rstrip("/")
+            if path and path != unquote(self_path):
+                names.add(posixpath.basename(path))
+        return frozenset(names)
