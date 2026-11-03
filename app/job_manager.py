@@ -17,6 +17,7 @@ Single worker process, single user, one operation at a time (as in the TUI).
 """
 
 import os
+import json
 import time
 import uuid
 import asyncio
@@ -369,6 +370,39 @@ class JobManager:
             except TargetIndexError as e:
                 return False, str(e)
         return True, ""
+
+    # ── App settings (shared by every device; stored beside the audit log) ──
+
+    SETTINGS_DEFAULTS = {"redownload_default": True}
+
+    def _settings_path(self) -> str:
+        return os.path.join(os.path.dirname(self.config.audit_db) or ".", "settings.json")
+
+    def get_settings(self) -> dict:
+        settings = dict(self.SETTINGS_DEFAULTS)
+        try:
+            with open(self._settings_path(), encoding="utf-8") as f:
+                stored = json.load(f)
+            settings.update({k: v for k, v in stored.items() if k in self.SETTINGS_DEFAULTS})
+        except FileNotFoundError:
+            pass
+        except Exception as e:  # unreadable file: fall back to defaults, never fail the page
+            logger.warning("settings.json unreadable (%s); using defaults", e)
+        return settings
+
+    def update_settings(self, changes: dict) -> dict:
+        settings = self.get_settings()
+        for key, default in self.SETTINGS_DEFAULTS.items():
+            if key in changes:
+                if not isinstance(changes[key], type(default)):
+                    raise ValueError(f"{key} must be {type(default).__name__}")
+                settings[key] = changes[key]
+        path = self._settings_path()
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=2)
+        os.replace(tmp, path)  # atomic
+        return settings
 
     def plex_info(self) -> dict:
         """Server identity for the connection pill and Settings (no secrets)."""

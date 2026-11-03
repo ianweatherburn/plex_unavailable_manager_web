@@ -114,3 +114,19 @@ def test_switch_off_never_contacts_arr(monkeypatch, tmp_path, fake_plex, plex_cl
 def test_switch_on_runs_arr(monkeypatch, tmp_path, fake_plex, plex_client, lib):
     _, called, _ = _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload=True)
     assert len(called) == 1
+
+
+def test_settings_persist_and_validate(monkeypatch, tmp_path):
+    import json
+    import pytest
+    m, _ = _manager(monkeypatch, tmp_path, _gone)
+    assert m.get_settings() == {"redownload_default": True}
+    assert m.update_settings({"redownload_default": False, "unknown": 1}) == {"redownload_default": False}
+    assert json.loads((tmp_path / "settings.json").read_text()) == {"redownload_default": False}
+    from core.config import Config
+    from app.job_manager import JobManager
+    assert JobManager(Config()).get_settings() == {"redownload_default": False}   # survives restart
+    with pytest.raises(ValueError):
+        m.update_settings({"redownload_default": "no"})
+    (tmp_path / "settings.json").write_text("{broken")
+    assert m.get_settings() == {"redownload_default": True}   # unreadable file -> defaults

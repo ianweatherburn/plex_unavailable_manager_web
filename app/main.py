@@ -222,6 +222,25 @@ async def remove(request: Request, payload: dict = Body(...)):
     return JSONResponse(result, status_code=200 if result.get("ok") else 409)
 
 
+@app.get("/api/settings")
+async def get_settings(request: Request):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    return {"ok": True, "settings": manager.get_settings()}
+
+
+@app.post("/api/settings")
+async def set_settings(request: Request, payload: dict = Body(...)):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    try:
+        return {"ok": True, "settings": manager.update_settings(payload)}
+    except (ValueError, OSError) as e:
+        return JSONResponse({"ok": False, "error": f"Could not save settings: {e}"}, status_code=400)
+
+
 @app.get("/api/activity")
 async def activity(request: Request, limit: int = 200):
     guard = _require_auth_json(request)

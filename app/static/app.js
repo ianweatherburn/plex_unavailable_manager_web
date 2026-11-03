@@ -35,6 +35,7 @@
     stream: null,
     streamJobId: null,
     autoMode: false,
+    settings: { redownload_default: true },  // app-wide, from /api/settings
     progress: null,                        // {jobId, title, itemKey, cards: Map}
   };
 
@@ -584,7 +585,7 @@
 
     const rd = $("#rv-redownload-row");
     rd.hidden = searchMode === "off";
-    $("#rv-redownload").checked = searchMode !== "off";
+    $("#rv-redownload").checked = searchMode !== "off" && state.settings.redownload_default;
     $("#rv-redownload-title").textContent = `Re-download with ${arrName()}`;
     const seasons = [...new Set(leave.concat(keep).map((g) => g.ep.season))].filter((s) => s !== null && s !== undefined);
     $("#rv-redownload-sub").textContent = (isMovie ? "Rescan, monitor, then search"
@@ -974,6 +975,22 @@
     refreshStatus();
   }
   $("#btn-reconnect").addEventListener("click", reconnect);
+
+  async function loadSettings() {
+    try { state.settings = { ...state.settings, ...(await api("/api/settings")).settings }; } catch (_) {}
+    $("#redownload-default").checked = state.settings.redownload_default;
+    $("#set-redownload-row").hidden = searchMode === "off";
+  }
+  $("#redownload-default").addEventListener("change", async (e) => {
+    const value = e.target.checked;
+    try {
+      state.settings = (await api("/api/settings", { redownload_default: value })).settings;
+      toast(value ? "Re-download will be ticked by default." : "Re-download will be off by default.");
+    } catch (err) {
+      e.target.checked = !value;
+      toast(err.message, true);
+    }
+  });
   // Connected: the pill opens Settings (full details live there; the hover title shows them too).
   // Offline: it retries the connection.
   $("#conn-pill").addEventListener("click", () => {
@@ -1001,4 +1018,5 @@
   renderTypeChips();
   route();
   refreshStatus();
+  loadSettings();
 })();

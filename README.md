@@ -24,7 +24,11 @@ symlinks into an InfiniDysk/NZBDav WebDAV mount. Works on desktop and as an iPho
 6. **Activity** lists every run from the audit log, practice runs included, with CSV export.
 
 **Practice mode** (Settings) runs the whole flow without changing anything; a banner shows while it
-is on. It starts on (`DEFAULT_DRY_RUN=true`).
+is on. It starts on (`DEFAULT_DRY_RUN=true`) and is remembered per device.
+
+**Re-download after removal** (Settings) sets whether the review sheet's "Re-download with
+Sonarr/Radarr" switch starts ticked. It is saved on the server (`/config/settings.json`), so it
+applies to every device; you can still flip the switch for a single run.
 
 ---
 
