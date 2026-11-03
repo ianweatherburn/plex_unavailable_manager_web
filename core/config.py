@@ -104,6 +104,10 @@ class Config:
         # Where symlink targets point (the rclone/WebDAV mount on the host). Protected: nothing under
         # it is ever written, and library roots overlapping it are refused at startup.
         self._target_mount_prefix = os.environ.get("TARGET_MOUNT_PREFIX", "/mnt/remote/nzbdav")
+        # Stores that are no longer used (e.g. an old Real-Debrid mount). Links pointing under these
+        # are treated as broken without a lookup. Comma-separated; empty = none.
+        self._retired_target_prefixes = [p.strip() for p in os.environ.get("RETIRED_TARGET_PREFIXES", "").split(",")
+                                         if p.strip()]
         # How "does the target exist?" is answered: infinidysk_db (default, one read-only query),
         # webdav (PROPFIND per folder, straight to InfiniDysk) or scandir (one listing per folder
         # through the FUSE mount; needs the mount inside the container).
@@ -212,6 +216,10 @@ class Config:
         return self._target_mount_prefix
 
     @property
+    def retired_target_prefixes(self) -> List[str]:
+        return list(self._retired_target_prefixes)
+
+    @property
     def target_source(self) -> str:
         return self._target_source
 
@@ -235,7 +243,7 @@ class Config:
 
     @property
     def protected_paths(self) -> List[str]:
-        paths = [self._target_mount_prefix]
+        paths = [self._target_mount_prefix, *self._retired_target_prefixes]
         if self._infinidysk_db:
             db = self._infinidysk_db.rstrip("/")
             paths.append(db if not db.endswith(".sqlite") else os.path.dirname(db))
@@ -411,6 +419,7 @@ class Config:
         L.append(f"  LIBRARY_ROOTS                  = {', '.join(self._library_roots)}")
         L.append(f"  PATH_MAP                       = {self._path_map or '(identity)'}")
         L.append(f"  TARGET_MOUNT_PREFIX (protected)= {self._target_mount_prefix}")
+        L.append(f"  RETIRED_TARGET_PREFIXES        = {', '.join(self._retired_target_prefixes) or '(none)'}")
         L.append(f"  TARGET_SOURCE                  = {self._target_source}")
         L.append(f"  INFINIDYSK_DB (read-only)      = {self._infinidysk_db}")
         L.append(f"  INFINIDYSK_WEBDAV_URL          = {self._infinidysk_webdav_url or '(unset)'}")

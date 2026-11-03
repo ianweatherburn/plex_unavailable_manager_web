@@ -190,3 +190,21 @@ def test_db_index_reports_both_errors_when_everything_fails(tmp_path):
     db = _pk_db(tmp_path, [(GUID.upper(), "/content/shows/a.mkv", "a", 2)], filler=3)
     with pytest.raises(TargetIndexError, match="refusing to trust"):
         InfiniDyskDbIndex(str(db), M, min_expected=100).exists(ids_target(GUID))
+
+
+def test_retired_targets_are_broken_without_lookup(tmp_path):
+    from core.safety.fs_guard import UnsafeConfiguration
+    from core.safety.target_index import RetiredTargets
+
+    class Boom:
+        def exists(self, t): raise AssertionError("looked up")
+        def confirm_absent(self, t): raise AssertionError("looked up")
+    idx = RetiredTargets(Boom(), ["/mnt/remote/realdebrid"], [M])
+    t = "/mnt/remote/realdebrid/__all__/Rel/ep.mkv"
+    assert idx.exists(t) is False and idx.confirm_absent(t) is True
+    with pytest.raises(AssertionError):
+        idx.exists(f"{M}/.ids/a/b/c/d/e/x")                 # active store still goes to the real index
+    assert not idx.retired("/mnt/remote/realdebrid2/x")      # prefix match is per folder
+    for bad in (["/"], ["relative/path"], [M], ["/mnt/remote"], [M + "/content"]):
+        with pytest.raises(UnsafeConfiguration):
+            RetiredTargets(Boom(), bad, [M])

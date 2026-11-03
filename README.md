@@ -321,3 +321,13 @@ The suite covers the classification truth table, every refusal of the disk guard
 links, paths outside the library roots, symlinked folders escaping into the InfiniDysk mount), the
 Plex allow-list, InfiniDysk lookups, last-version acknowledgement and dry-run having no side
 effects.
+
+### Retired stores (old Real-Debrid / Zurg links)
+
+Links that still point into a store you no longer use can't be looked up in InfiniDysk and show as
+"Can't verify". List those mounts in `RETIRED_TARGET_PREFIXES` (comma-separated, e.g.
+`/mnt/remote/realdebrid`) and such links are treated as broken without any lookup, so they can be
+removed (and re-requested from Radarr/Sonarr) like any other missing file. Plex's own fresh file check
+must still report the file missing before anything is removed. A retired prefix that overlaps the
+active `TARGET_MOUNT_PREFIX` is refused at startup.
+

@@ -187,3 +187,21 @@ def test_delete_timeout_still_listed_is_error(fake_plex, plex_client, lib, audit
     res = ex.run(BatchRequest([Selection(1, 12), Selection(2, 22)], confirmed=True))
     assert res.aborted and [o.status for o in res.outcomes] == ["error"]
     assert events[-1]["step"] == "plex" and events[-1]["state"] == "error"
+
+
+def test_retired_store_link_removed_only_when_plex_agrees(fake_plex, plex_client, lib, audit, tmp_path):
+    from core.safety.fs_guard import FsGuard
+    from core.safety.target_index import RetiredTargets
+    rd = "/mnt/remote/realdebrid/__all__/Rel/ep.mkv"
+    gone = os.path.join(lib.path, "S/ep9.rd.mkv"); os.makedirs(os.path.dirname(gone), exist_ok=True); os.symlink(rd, gone)
+    plays = os.path.join(lib.path, "S/ep8.rd.mkv"); os.symlink(rd, plays)
+    fake_plex.add_episode(9, [media(91, (gone, False, False))])
+    fake_plex.add_episode(8, [media(81, (plays, True, True))])          # Plex still reaches this one
+    base = lib.guard()
+    guard = FsGuard(base.roots, base.mapper, RetiredTargets(base.index, ["/mnt/remote/realdebrid"]),
+                    forbidden=base.forbidden)
+    ex = Executor(plex_client, guard, audit, dry_run=False, storage_ok=lambda: (True, ""))
+    res = ex.run(BatchRequest([Selection(9, 91), Selection(8, 81)], confirmed=True, acknowledge_last_versions=True))
+    by = {o.selection.rating_key: o.status for o in res.outcomes}
+    assert by == {9: "deleted", 8: "skipped"}
+    assert not os.path.lexists(gone) and os.path.islink(plays)

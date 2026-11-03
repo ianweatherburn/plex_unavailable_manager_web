@@ -351,3 +351,40 @@ class WebDavIndex(_DirListingIndex):
             if path and path != unquote(self_path):
                 names.add(posixpath.basename(path))
         return frozenset(names)
+
+
+class RetiredTargets:
+    """Wraps the real index. Links that point under a retired store (e.g. an old Real-Debrid mount
+    that is no longer used) are broken by definition: exists() is False and confirm_absent() is True
+    without any lookup. Everything else goes to the wrapped index unchanged.
+
+    Opt-in only (RETIRED_TARGET_PREFIXES). The fresh Plex check before each removal still has to say
+    the file is missing, so a link that somehow still plays is never touched.
+    """
+
+    def __init__(self, inner, prefixes: list[str], active_prefixes: list[str] = ()):
+        from .fs_guard import UnsafeConfiguration
+        self.inner = inner
+        self.prefixes = []
+        for p in prefixes:
+            n = _norm(p)
+            if not posixpath.isabs(n) or n == "/":
+                raise UnsafeConfiguration(f"retired target prefix {p!r} must be an absolute folder, not /")
+            for a in active_prefixes:
+                a = _norm(a)
+                if n == a or a.startswith(n + "/") or n.startswith(a + "/"):
+                    raise UnsafeConfiguration(f"retired target prefix {p} overlaps the active store {a}")
+            self.prefixes.append(n)
+
+    def retired(self, target: str) -> bool:
+        t = _norm(target)
+        return any(t == p or t.startswith(p + "/") for p in self.prefixes)
+
+    def exists(self, target: str) -> bool:
+        return False if self.retired(target) else self.inner.exists(target)
+
+    def confirm_absent(self, target: str) -> bool:
+        return True if self.retired(target) else self.inner.confirm_absent(target)
+
+    def __getattr__(self, name):          # load(), ensure_trustworthy(), loaded, ...
+        return getattr(self.inner, name)

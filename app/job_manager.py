@@ -38,7 +38,7 @@ from core.safety.fs_guard import FsGuard, PathMapper
 from core.safety.inspector import check_item, merge_checks
 from core.safety.scanner import ScanCancelled, rescan_title, row_after_removal, scan_section
 from core.safety.plex_guard import PlexClient
-from core.safety.target_index import (InfiniDyskDbIndex, ScandirIndex, TargetIndexError,
+from core.safety.target_index import (RetiredTargets, InfiniDyskDbIndex, ScandirIndex, TargetIndexError,
                                       WebDavIndex)
 from app.version import __version__
 
@@ -222,6 +222,8 @@ class JobManager:
             self.safety_error = f"Audit log unavailable at {config.audit_db}: {e}"
         try:
             FsGuard(config.library_roots, self.mapper, _NullIndex(), forbidden=config.protected_paths)
+            if config.retired_target_prefixes:
+                RetiredTargets(_NullIndex(), config.retired_target_prefixes, [config.target_mount_prefix])
         except Exception as e:
             self.safety_error = str(e)
         self._guarded: Optional[PlexClient] = None
@@ -333,6 +335,11 @@ class JobManager:
 
     def target_index(self):
         """A fresh index per operation (InfiniDysk content changes all the time)."""
+        inner = self._active_index()
+        retired = self.config.retired_target_prefixes
+        return RetiredTargets(inner, retired, [self.config.target_mount_prefix]) if retired else inner
+
+    def _active_index(self):
         src = self.config.target_source
         if src == "webdav":
             return WebDavIndex(self.config.infinidysk_webdav_url, self.config.target_mount_prefix,
@@ -354,7 +361,7 @@ class JobManager:
                     next(it, None)
             except OSError as e:
                 return False, f"library folder {root} is not readable ({e.strerror or e})"
-        if isinstance(index, InfiniDyskDbIndex):
+        if isinstance(getattr(index, "inner", index), InfiniDyskDbIndex):
             try:
                 index.ensure_trustworthy()      # schema + plausible size; no full read
             except TargetIndexError as e:
@@ -600,7 +607,7 @@ class JobManager:
 
             def _run():
                 index = self.target_index()
-                if isinstance(index, InfiniDyskDbIndex):
+                if isinstance(getattr(index, "inner", index), InfiniDyskDbIndex):
                     index.load()
                 guard = FsGuard(self.config.library_roots, self.mapper, index,
                                 forbidden=self.config.protected_paths, cache_roots=True)
