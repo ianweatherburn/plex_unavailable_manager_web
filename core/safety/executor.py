@@ -21,6 +21,7 @@ from typing import Callable
 from .audit import AuditEntry, AuditLog
 from .classification import PartView, VersionClass, classify
 from .fs_guard import DiskState, FsGuard
+from .inspector import version_label
 from .plex_guard import PlexClient, PlexItem, PlexMedia
 
 EventFn = Callable[[dict], None]
@@ -154,6 +155,7 @@ class Executor:
 
         cls, reason, views = self.evaluate(item, media)
         entry.classification = cls.value
+        entry.version = version_label(media)
         entry.part_paths = [v.plex_path for v in views]
         entry.link_targets = [v.probe.link_target for v in views if v.probe and v.probe.link_target]
         if not cls.deletable:

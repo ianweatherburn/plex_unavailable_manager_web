@@ -800,24 +800,65 @@
   }));
 
   const showName = (t) => (t || "").replace(/\s+S\d{2}E\d{2}.*$/, "");
+  // One line per file: which episode, which library + version, what happened, and the part of the
+  // file name that tells copies apart (same trimming as the episode cards).
+  function resultText(f) {
+    const r = f.plex_result || "";
+    if (f.error) return `Failed: ${f.error}`;
+    if (r === "deleted") return "Removed";
+    if (r.startsWith("DRY")) return "Would remove";
+    if (r.startsWith("skipped")) return `Left alone: ${r.replace(/^skipped:\s*/, "")}`;
+    return r;
+  }
+  function activityLine(f) {
+    const file = (f.part_paths || []).map(baseName)[0] || "";
+    const tags = file ? midTrim(stripForActivity(file, f.item_title), 60) : "";
+    const what = [f.library, f.version || null].filter(Boolean).join(" · ");
+    const ep = (f.item_title || "").replace(/^(.*?)\s+(S\d{2}E\d{2})\s*/, "$2 ");
+    return `<li><span class="act__ep">${esc(ep)}</span>${what ? ` <span class="act__ver">${esc(what)}</span>` : ""}
+      <span class="act__res">${esc(resultText(f))}${tags ? ` · ${esc(tags)}` : ""}</span></li>`;
+  }
+  function stripForActivity(file, itemTitle) {
+    const show = showName(itemTitle);
+    const m = (itemTitle || "").match(/S(\d{2})E(\d{2})\s*(.*)$/);
+    let n = file;
+    const sep = "[\\s._-]*";
+    if (show) n = n.replace(new RegExp(`^${reEsc(show).replace(/\\? /g, "[\\s._]")}${sep}(\\(?\\d{4}\\)?)?${sep}`, "i"), "");
+    if (m) {
+      n = n.replace(new RegExp(`^S0*${Number(m[1])}E0*${Number(m[2])}${sep}`, "i"), "");
+      if (m[3]) n = n.replace(new RegExp(`^${reEsc(m[3]).replace(/\\? /g, "[\\s._]")}${sep}`, "i"), "");
+    }
+    n = n.trim().length >= 6 ? n.trim() : file;
+    return n.replace(/\.(mkv|mp4|m4v|avi|ts|m2ts|mov|wmv|webm)$/i, "");
+  }
   function batchSummary(entries) {
     const files = entries.filter((e) => e.plex_result !== "arr follow-up");
     const arr = entries.filter((e) => e.plex_result === "arr follow-up");
     const dry = files.length && files.every((e) => e.dry_run);
-    const removed = files.filter((e) => e.plex_result === "deleted").length;
-    const wouldRemove = files.filter((e) => (e.plex_result || "").startsWith("DRY")).length;
+    const removedF = files.filter((e) => e.plex_result === "deleted");
+    const wouldF = files.filter((e) => (e.plex_result || "").startsWith("DRY"));
     const skipped = files.filter((e) => (e.plex_result || "").startsWith("skipped")).length;
     const errors = files.filter((e) => e.error).length;
-    const kind = dry ? "practice" : removed ? "removed" : "skipped";
+    const kind = dry ? "practice" : removedF.length ? "removed" : "skipped";
     const names = [...new Set(files.map((e) => showName(e.item_title)).filter(Boolean))];
     const title = names.length > 1 ? `${names[0]} and ${plural(names.length - 1, "other")}` : (names[0] || "Removal");
+    const byLib = (list) => {
+      const counts = {};
+      list.forEach((e) => { const k = e.library || "?"; counts[k] = (counts[k] || 0) + 1; });
+      const libs = Object.keys(counts);
+      return libs.length > 1 || (libs.length === 1 && libs[0] !== "?")
+        ? ` (${libs.map((l) => `${counts[l]} from ${l}`).join(", ")})` : "";
+    };
     const bits = [];
-    if (dry) bits.push(`Practice run: would remove ${plural(wouldRemove, "missing file")}.`);
-    else if (removed) bits.push(`Removed ${plural(removed, "missing file")}.`);
+    if (dry) bits.push(`Practice run: would remove ${plural(wouldF.length, "missing file")}${byLib(wouldF)}.`);
+    else if (removedF.length) bits.push(`Removed ${plural(removedF.length, "missing file")}${byLib(removedF)}.`);
     if (skipped) bits.push(`Left ${plural(skipped, "file")} alone after re-checking.`);
     if (errors) bits.push(`${plural(errors, "error")}.`);
-    arr.forEach((a) => a.arr_action && bits.push(a.arr_action + "."));
-    return { kind, title, detail: bits.join(" "), files, ts: entries[0].ts, count: dry ? wouldRemove : removed || skipped };
+    [...new Set(arr.map((a) => a.arr_action).filter(Boolean))].forEach((t) => bits.push(t + "."));
+    files.sort((a, b) => (a.item_title || "").localeCompare(b.item_title || "", undefined, { numeric: true })
+      || (a.library || "").localeCompare(b.library || ""));
+    return { kind, title, detail: bits.join(" "), files, ts: entries[0].ts,
+             count: dry ? wouldF.length : removedF.length || skipped };
   }
   function dayLabel(d) {
     const today = new Date(); today.setHours(0, 0, 0, 0);
@@ -838,7 +879,7 @@
       const label = dayLabel(d);
       if (label !== lastDay) { html += `<span class="day">${label}</span>`; lastDay = label; }
       const glyph = b.kind === "skipped" ? "!" : String(b.count);
-      const lines = b.files.map((f) => `<li>${esc(f.item_title || "")}: ${esc(f.error || f.plex_result || "")}${f.disk_action && f.disk_action !== "none" ? ` · ${esc(f.disk_action)}` : ""}</li>`).join("");
+      const lines = b.files.map(activityLine).join("");
       html += `<article class="act"><span class="act__icon act__icon--${b.kind}">${esc(glyph)}</span>
         <div class="act__body"><div class="act__top"><span class="act__title">${esc(b.title)}</span>
         <span class="act__time">${d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span></div>
@@ -848,7 +889,7 @@
     $("#activity-list").innerHTML = html;
   }
   $("#btn-export").addEventListener("click", () => {
-    const cols = ["ts", "batch_id", "dry_run", "library", "item_title", "rating_key", "media_id", "classification",
+    const cols = ["ts", "batch_id", "dry_run", "library", "item_title", "version", "rating_key", "media_id", "classification",
       "disk_action", "plex_result", "arr_action", "http_status", "error", "part_paths", "link_targets"];
     const q = (v) => `"${String(Array.isArray(v) ? v.join(" | ") : v ?? "").replace(/"/g, '""')}"`;
     const csv = [cols.join(",")].concat(activityEntries.map((e) => cols.map((c) => q(e[c])).join(","))).join("\n");

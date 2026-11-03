@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS audit (
   item_title TEXT,
   rating_key INTEGER,
   media_id INTEGER,
+  version TEXT,
   part_paths TEXT,
   classification TEXT,
   disk_action TEXT,
@@ -45,6 +46,7 @@ class AuditEntry:
     item_title: str | None = None
     rating_key: int | None = None
     media_id: int | None = None
+    version: str | None = None            # e.g. "4K · MKV · 6.1 GB"
     part_paths: list[str] = field(default_factory=list)
     classification: str | None = None
     disk_action: str | None = None
@@ -61,6 +63,11 @@ class AuditLog:
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA)
+        # Additive migrations for logs created by earlier versions (ADD COLUMN only; history is untouched).
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(audit)")}
+        if "version" not in cols:
+            with self._conn:
+                self._conn.execute("ALTER TABLE audit ADD COLUMN version TEXT")
 
     def record(self, e: AuditEntry) -> None:
         row = asdict(e)
