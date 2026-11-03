@@ -596,6 +596,28 @@
   // ── Review sheet ───────────────────────────────────────────────────
   $("#btn-review").addEventListener("click", () => openReview(false));
 
+  // Per-run "Refresh Radarr/Sonarr" switch (starts from Settings). Re-download always refreshes first,
+  // so while Re-download is on the refresh switch is shown on and locked.
+  function syncRefresh(pre, name) {
+    const rd = $(`#${pre}-redownload`), rf = $(`#${pre}-refresh`);
+    const locked = !$(`#${pre}-redownload-row`).hidden && rd.checked;
+    if (locked) { rf.dataset.user = rf.dataset.user ?? String(rf.checked); rf.checked = true; }
+    else if (rf.dataset.user !== undefined) { rf.checked = rf.dataset.user === "true"; delete rf.dataset.user; }
+    rf.disabled = locked;
+    $(`#${pre}-refresh-title`).textContent = `Refresh ${name}`;
+    $(`#${pre}-refresh-sub`).textContent = locked ? "Part of re-downloading"
+      : `Tell ${name} the file is gone (once per title, after removal)`;
+  }
+  function initRefresh(pre, name) {
+    const rf = $(`#${pre}-refresh`);
+    delete rf.dataset.user;
+    rf.checked = !!state.settings.refresh_after_removal;
+    syncRefresh(pre, name);
+  }
+  $("#rv-redownload").addEventListener("change", () => syncRefresh("rv", arrName()));
+  $("#bk-redownload").addEventListener("change", () => syncRefresh("bk", $("#bk-refresh").dataset.arr || "Radarr/Sonarr"));
+  $("#rv-refresh").addEventListener("change", (e) => { if (!e.target.disabled) delete e.target.dataset.user; });
+
   function arrName() { return state.item.item.type === "movie" ? "Radarr" : "Sonarr"; }
 
   function openReview(auto) {
@@ -633,11 +655,12 @@
     $("#rv-redownload").checked = searchMode !== "off" && state.settings.redownload_default;
     $("#rv-redownload-title").textContent = `Re-download with ${arrName()}`;
     const seasons = [...new Set(leave.concat(keep).map((g) => g.ep.season))].filter((s) => s !== null && s !== undefined);
-    $("#rv-redownload-sub").textContent = (isMovie ? "On: refresh, monitor, then search"
-      : `On: refresh, monitor ${seasons.map((s) => "S" + s).join(", ") || "the season"}, then search`)
-      + (state.settings.refresh_after_removal ? ` · Off: ${arrName()} is only refreshed` : ` · Off: ${arrName()} isn't contacted`)
+    $("#rv-redownload-sub").textContent = (isMovie ? "Refresh, monitor, then search"
+      : `Refresh, monitor ${seasons.map((s) => "S" + s).join(", ") || "the season"}, then search`)
+
       + (multiLib() ? " · each library uses its own instance" : "");
 
+    initRefresh("rv", arrName());
     const ack = $("#rv-ack");
     ack.checked = false;
     $("#rv-ack-row").hidden = leave.length === 0;
@@ -684,11 +707,13 @@
       const r = await api("/api/remove", {
         selections, confirmed: true, acknowledge_last_versions: !$("#rv-ack-row").hidden && $("#rv-ack").checked,
         covered_by: coveredBy,
+        refresh: $("#rv-refresh").checked,
         redownload, dry_run: state.practice,
       });
       $("#review").close();
       const labels = {
         title: state.item.item.title, itemKey: state.itemKey, dryRun: r.dry_run, redownload,
+        refresh: $("#rv-refresh").checked,
         arrName: arrName(),
         items: allVersions().filter((v) => state.selected.has(v.key))
           .map(({ key, ep, ver }) => ({ key, name: epName(ep), thumb: ep.thumb, version: shortLabel(ver) })),
@@ -709,7 +734,7 @@
 
   function beginProgress(jobId, labels) {
     const cards = new Map();
-    const steps = ["check", "unlink", "plex"].concat(labels.redownload || state.settings.refresh_after_removal ? ["arr"] : []);
+    const steps = ["check", "unlink", "plex"].concat(labels.redownload || labels.refresh ? ["arr"] : []);
     labels.items.forEach((it) => cards.set(it.key, { ...it, steps: Object.fromEntries(steps.map((s) => [s, { state: "wait", text: "" }])) }));
     state.progress = { jobId, labels, cards, done: false, fromHealth: state.origin === "health" };
     $("#prog-eyebrow").textContent = labels.title || "";
@@ -1137,8 +1162,10 @@
       + (rows.length > show.length ? `<li class="muted">and ${rows.length - show.length} more</li>` : "");
     const arrs = [...new Set(rows.map((r) => (r.type === "movie" ? "Radarr" : "Sonarr")))].sort();
     $("#bk-redownload-title").textContent = `Re-download with ${arrs.join(" and ")}`;
+    $("#bk-refresh").dataset.arr = arrs.join(" and ");
     $("#bk-redownload-row").hidden = searchMode === "off";
     $("#bk-redownload").checked = searchMode !== "off" && state.settings.redownload_default;
+    initRefresh("bk", arrs.join(" and "));
     const ack = $("#bk-ack");
     $("#bk-ack-row").hidden = !last;
     ack.checked = false;
@@ -1173,6 +1200,7 @@
         acknowledge_stores: $("#bk-ack2").checked ? bulkSuspects : [],
         confirmed: true, dry_run: state.practice,
         redownload: !$("#bk-redownload-row").hidden && $("#bk-redownload").checked,
+        refresh: $("#bk-refresh").checked,
       });
       $("#bulk-dialog").close();
       followBulk(r.job_id, r.titles, r.dry_run);

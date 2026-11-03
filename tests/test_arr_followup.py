@@ -73,7 +73,7 @@ def test_episode_whose_show_is_gone_falls_back_to_title(monkeypatch, tmp_path):
     assert note == "Refreshed in Sonarr (no re-download requested)"
 
 
-def _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload):
+def _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload, refresh=None):
     import time
     from app.job_manager import Job
     from core.safety.executor import BatchRequest, Selection
@@ -102,7 +102,7 @@ def _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload):
     async def run():
         job = Job("j", "remove")
         t0 = time.monotonic()
-        await m._run_remove(job, req, dry_run=False, redownload=redownload)
+        await m._run_remove(job, req, dry_run=False, redownload=redownload, refresh=refresh)
         return time.monotonic() - t0
 
     return asyncio.run(run()), called, fake_plex
@@ -206,3 +206,15 @@ def test_refresh_setting_off_still_refreshes_when_redownload_on(monkeypatch, tmp
     (tmp_path / "settings.json").write_text(json.dumps({"refresh_after_removal": False}))
     _, called, _ = _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload=True)
     assert len(called) == 1 and called[0][3] is True
+
+
+def test_per_run_refresh_switch_overrides_setting(monkeypatch, tmp_path, fake_plex, plex_client, lib):
+    _, called, _ = _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload=False, refresh=False)
+    assert called == []                                          # setting on, switched off for this run
+
+
+def test_per_run_refresh_on_despite_setting_off(monkeypatch, tmp_path, fake_plex, plex_client, lib):
+    import json
+    (tmp_path / "settings.json").write_text(json.dumps({"refresh_after_removal": False}))
+    _, called, _ = _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload=False, refresh=True)
+    assert len(called) == 1 and called[0][3] is False

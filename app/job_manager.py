@@ -753,13 +753,19 @@ class JobManager:
                            acknowledge_last_versions=bool(payload.get("acknowledge_last_versions")),
                            actor="web", covered_by=covered)
         redownload = bool(payload.get("redownload")) and self.config.search_after_purge_mode != "off"
+        # Per-run "Refresh Radarr/Sonarr" switch; missing = the Settings default.
+        refresh = (self.get_settings()["refresh_after_removal"] if payload.get("refresh") is None
+                   else bool(payload.get("refresh")))
 
         job = self.new_job("remove")
         self._active_job = job
-        asyncio.ensure_future(self._run_remove(job, req, dry_run, redownload))
+        asyncio.ensure_future(self._run_remove(job, req, dry_run, redownload, refresh))
         return {"ok": True, "job_id": job.id, "count": len(selections), "dry_run": dry_run}
 
-    async def _run_remove(self, job: "Job", req: BatchRequest, dry_run: bool, redownload: bool) -> None:
+    async def _run_remove(self, job: "Job", req: BatchRequest, dry_run: bool, redownload: bool,
+                          refresh: Optional[bool] = None) -> None:
+        if refresh is None:
+            refresh = self.get_settings()["refresh_after_removal"]
         try:
             mode = "PRACTICE (dry run)" if dry_run else "LIVE"
             job.log(f"[REMOVE] {mode}: {len(req.selections)} file(s) selected.")
@@ -785,11 +791,10 @@ class JobManager:
             # After every live removal (Plex + disk done), Radarr/Sonarr are asked to refresh the title so
             # they see the file is gone, as the TUI did. The "Re-download" switch only decides whether
             # they are also asked to monitor and search for a replacement.
-            refresh = self.get_settings()["refresh_after_removal"]
             if removed and not dry_run and (redownload or refresh):
                 arr_note = await self._arr_followup(job, result.batch_id, removed, redownload)
             elif removed and not dry_run:
-                job.log(f"[ARR] Refresh after removal is off in Settings and re-download is off; "
+                job.log(f"[ARR] Refresh and re-download both switched off; "
                         f"{self._arr_names(removed)} not contacted.")
             elif dry_run and result.removed and (redownload or refresh):
                 what = "rescan and search" if redownload else "rescan"
@@ -876,13 +881,18 @@ class JobManager:
                     + " is working: an unusually large share of its links look missing."}
         dry_run = self.config.default_dry_run if payload.get("dry_run") is None else bool(payload["dry_run"])
         redownload = bool(payload.get("redownload")) and self.config.search_after_purge_mode != "off"
+        # Per-run "Refresh Radarr/Sonarr" switch; missing = the Settings default.
+        refresh = (self.get_settings()["refresh_after_removal"] if payload.get("refresh") is None
+                   else bool(payload.get("refresh")))
         job = self.new_job("bulk")
         self._active_job = job
-        asyncio.ensure_future(self._run_bulk(job, rows, dry_run, redownload, mode))
+        asyncio.ensure_future(self._run_bulk(job, rows, dry_run, redownload, mode, refresh))
         return {"ok": True, "job_id": job.id, "titles": len(rows), "dry_run": dry_run, "mode": mode}
 
     async def _run_bulk(self, job: "Job", rows: List[dict], dry_run: bool, redownload: bool,
-                        mode: str = "good") -> None:
+                        mode: str = "good", refresh: Optional[bool] = None) -> None:
+        if refresh is None:
+            refresh = self.get_settings()["refresh_after_removal"]
         total = len(rows)
         tally = {"done": 0, "total": total, "removed": 0, "skipped": 0, "errors": 0,
                  "left_other": 0, "mode": mode, "fixed_titles": 0, "nothing_to_do": 0, "dry_run": dry_run,
@@ -971,7 +981,7 @@ class JobManager:
                                               "library": row["library"], "phase": "done"})
 
             arr_note = None
-            if all_removed and not dry_run and (redownload or self.get_settings()["refresh_after_removal"]):
+            if all_removed and not dry_run and (redownload or refresh):
                 job._record("bulk_progress", {**tally, "index": tally["done"], "title": "", "library": "",
                                               "phase": "arr", "arr_name": self._arr_names(all_removed)})
                 arr_note = await self._arr_followup(job, last_batch or "bulk", all_removed, redownload)
