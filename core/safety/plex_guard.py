@@ -117,17 +117,18 @@ class PlexClient:
     def close(self) -> None:
         self._http.close()
 
-    def _get(self, path: str, **params: Any) -> dict[str, Any]:
-        r = self._http.get(path, params=params)
+    def _get(self, path: str, _timeout: float | None = None, **params: Any) -> dict[str, Any]:
+        r = (self._http.get(path, params=params, timeout=_timeout) if _timeout
+             else self._http.get(path, params=params))
         r.raise_for_status()
         return r.json().get("MediaContainer", {})
 
     def libraries(self) -> list[dict[str, Any]]:
         return self._get("/library/sections").get("Directory", [])
 
-    def item(self, rating_key: int, check_files: bool = True) -> PlexItem:
+    def item(self, rating_key: int, check_files: bool = True, timeout: float | None = None) -> PlexItem:
         params = {"checkFiles": 1} if check_files else {}
-        mc = self._get(f"/library/metadata/{int(rating_key)}", **params)
+        mc = self._get(f"/library/metadata/{int(rating_key)}", _timeout=timeout, **params)
         meta = (mc.get("Metadata") or [None])[0]
         if meta is None:
             raise LookupError(f"rating key {rating_key} not found")

@@ -35,7 +35,10 @@ library filter) asks once, then works through those titles in the background, on
 progress bar and a Stop button: each title is re-checked and only missing files whose episode or
 movie still has a good copy are removed, so nothing leaves Plex; only-copy episodes are left for you.
 Practice mode is respected, and Radarr/Sonarr (if switched on in the prompt) is asked once at the
-end. Only the latest scan is kept
+end. If Plex is slow to check a title's files just before removal (it reads every file, good copies
+included, through the storage mount), the waiting step shows a running timer; after
+`PLEX_CHECK_TIMEOUT` (default 60 s) that title is left alone and a bulk run moves on to the next one.
+Only the latest scan is kept
 (`/config/scan-latest.json`). Files that can't be verified are counted in the summary but not
 listed.
 

@@ -139,3 +139,51 @@ def test_audit_migrates_old_log(tmp_path):
     log.record(AuditEntry(batch_id="new", dry_run=True, version="1080p"))
     rows = log.recent()
     assert [r["batch_id"] for r in rows] == ["new", "old"] and rows[0]["version"] == "1080p" and rows[1]["version"] is None
+
+
+# ── Plex slow to answer ───────────────────────────────────────────────
+
+def _two_eps(fake_plex, lib):
+    out = {}
+    for rk in (1, 2):
+        good = lib.link(f"S/ep{rk}.good.mkv", f"ok/ep{rk}.mkv", alive=True)
+        bad = lib.link(f"S/ep{rk}.bad.mkv", f"gone/ep{rk}.mkv", alive=False)
+        fake_plex.add_episode(rk, [media(rk * 10 + 1, (good, True, True)), media(rk * 10 + 2, (bad, False, False))])
+        out[rk] = bad
+    return out
+
+
+def test_check_timeout_leaves_item_alone_and_continues(fake_plex, plex_client, lib, audit):
+    bad = _two_eps(fake_plex, lib)
+    fake_plex.timeout_when = lambda r: r.method == "GET" and r.url.path.endswith("/metadata/1") \
+        and r.url.params.get("checkFiles") == "1"
+    events = []
+    ex = Executor(plex_client, lib.guard(), audit, dry_run=False, storage_ok=lambda: (True, ""),
+                  on_event=events.append, check_timeout=5)
+    res = ex.run(BatchRequest([Selection(1, 12), Selection(2, 22)], confirmed=True))
+    assert not res.aborted
+    by = {o.selection.rating_key: o for o in res.outcomes}
+    assert by[1].status == "skipped" and by[1].timed_out and "didn't answer" in by[1].message
+    assert by[2].status == "deleted"
+    assert fake_plex.deletes == [("DELETE", "/library/metadata/2/media/22")]
+    assert os.path.islink(bad[1]) and not os.path.lexists(bad[2])
+    assert any(e["key"] == "1:12" and e["state"] == "active" and "Waiting for Plex" in e["text"] for e in events)
+
+
+def test_delete_timeout_confirmed_by_reread(fake_plex, plex_client, lib, audit):
+    _two_eps(fake_plex, lib)
+    fake_plex.timeout_when = lambda r: r.method == "DELETE"
+    fake_plex.delete_then_timeout = True           # Plex did it, just answered too late
+    res = make_exec(plex_client, lib, audit, dry_run=False).run(BatchRequest([Selection(1, 12)], confirmed=True))
+    assert [o.status for o in res.outcomes] == ["deleted"]
+    assert "confirmed" in audit.recent()[0]["plex_result"]
+
+
+def test_delete_timeout_still_listed_is_error(fake_plex, plex_client, lib, audit):
+    _two_eps(fake_plex, lib)
+    fake_plex.timeout_when = lambda r: r.method == "DELETE"
+    events = []
+    ex = Executor(plex_client, lib.guard(), audit, dry_run=False, storage_ok=lambda: (True, ""), on_event=events.append)
+    res = ex.run(BatchRequest([Selection(1, 12), Selection(2, 22)], confirmed=True))
+    assert res.aborted and [o.status for o in res.outcomes] == ["error"]
+    assert events[-1]["step"] == "plex" and events[-1]["state"] == "error"

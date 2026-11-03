@@ -89,6 +89,10 @@ class Config:
         # HTTP timeout (seconds) for the plexapi client. The library default is
         # 30s; a single slow request (e.g. a metadata reload) can exceed that.
         self._plex_timeout = _get_int("PLEX_TIMEOUT", 120)
+        # Timeout for the fresh "check the files" read Plex does just before each removal. Plex reads
+        # every file of the item through the storage mount there, which can stall. On timeout the
+        # item is left alone (nothing has changed) and the run carries on.
+        self._plex_check_timeout = _get_int("PLEX_CHECK_TIMEOUT", 60)
 
         # Safety core: where the Plex library symlinks live, and how link targets are verified.
         # Comma-separated library roots as seen inside the container. Only symlinks under these
@@ -254,6 +258,10 @@ class Config:
     def plex_timeout(self) -> int:
         return self._plex_timeout
 
+    @property
+    def plex_check_timeout(self) -> int:
+        return self._plex_check_timeout
+
     # ── Behaviour ─────────────────────────────────────────────────────
     @property
     def default_dry_run(self) -> bool:
@@ -397,6 +405,7 @@ class Config:
         L.append(f"  PLEX_URL                       = {self.plex_url}")
         L.append(f"  PLEX_TOKEN                     = {self._secret_state(self._plex_token)}")
         L.append(f"  PLEX_TIMEOUT                   = {self._plex_timeout}")
+        L.append(f"  PLEX_CHECK_TIMEOUT             = {self._plex_check_timeout}")
 
         L.append("Safety core:")
         L.append(f"  LIBRARY_ROOTS                  = {', '.join(self._library_roots)}")

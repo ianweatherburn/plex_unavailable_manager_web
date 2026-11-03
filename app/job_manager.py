@@ -677,7 +677,8 @@ class JobManager:
                 ex = Executor(self.guarded_plex(), self.fs_guard(index), self.audit, dry_run=dry_run,
                               storage_ok=lambda: self.storage_ok(index),
                               on_event=lambda ev: job._record("step", ev),
-                              cancelled=lambda: job.cancelled)
+                              cancelled=lambda: job.cancelled,
+                              check_timeout=self.config.plex_check_timeout)
                 return ex.run(req)
 
             result = await asyncio.to_thread(_execute)
@@ -706,7 +707,8 @@ class JobManager:
                 "aborted": result.aborted,
                 "reason": result.abort_reason,
                 "removed": sum(o.status in ("deleted", "dry_run") for o in result.outcomes),
-                "skipped": sum(o.status == "skipped" for o in result.outcomes),
+                "skipped": sum(o.status == "skipped" and not o.timed_out for o in result.outcomes),
+                "timed_out": sum(o.timed_out for o in result.outcomes),
                 "errors": sum(o.status == "error" for o in result.outcomes),
                 "arr": arr_note,
                 "health": health_updates,
@@ -765,7 +767,8 @@ class JobManager:
     async def _run_bulk(self, job: "Job", rows: List[dict], dry_run: bool, redownload: bool) -> None:
         total = len(rows)
         tally = {"done": 0, "total": total, "removed": 0, "skipped": 0, "errors": 0,
-                 "left_only_copy": 0, "fixed_titles": 0, "nothing_to_do": 0, "dry_run": dry_run}
+                 "left_only_copy": 0, "fixed_titles": 0, "nothing_to_do": 0, "dry_run": dry_run,
+                 "timed_out": []}
         all_removed, last_batch, stop_reason = [], None, None
         mode = "PRACTICE (dry run)" if dry_run else "LIVE"
         job.log(f"[BULK] {mode}: fixing {total} title(s) where a good copy remains.")
@@ -789,7 +792,9 @@ class JobManager:
                         return None, left
                     ex = Executor(self.guarded_plex(), self.fs_guard(index), self.audit, dry_run=dry_run,
                                   storage_ok=lambda: self.storage_ok(index),
-                                  on_event=lambda ev: None, cancelled=lambda: job.cancelled)
+                                  on_event=lambda ev: job._record("bulk_step", {"state": ev.get("state"), "text": ev.get("text")}),
+                                  cancelled=lambda: job.cancelled,
+                                  check_timeout=self.config.plex_check_timeout)
                     return ex.run(BatchRequest(selections=picked, confirmed=True,
                                                acknowledge_last_versions=False, actor="web-bulk")), left
 
@@ -811,7 +816,11 @@ class JobManager:
                     last_batch = result.batch_id
                     removed = [o for o in result.outcomes if o.status in ("deleted", "dry_run")]
                     tally["removed"] += len(removed)
-                    tally["skipped"] += sum(o.status == "skipped" for o in result.outcomes)
+                    tally["skipped"] += sum(o.status == "skipped" and not o.timed_out for o in result.outcomes)
+                    if any(o.timed_out for o in result.outcomes):
+                        tally["timed_out"].append(where)
+                        job.log(f"[BULK] {where}: Plex didn't answer the file check in "
+                                f"{self.config.plex_check_timeout}s; left alone, moving on.")
                     tally["errors"] += sum(o.status == "error" for o in result.outcomes)
                     for o in result.outcomes:
                         job.log(f"[BULK] {where}: {o.status.upper()} {o.selection.rating_key}/{o.selection.media_id}: {o.message}")

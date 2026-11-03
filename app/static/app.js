@@ -689,6 +689,18 @@
     return ["wait", "Waiting"];
   }
 
+  // Seconds an active step has been running (client clock), shown once it is noticeably slow.
+  const elapsed = (since) => {
+    const n = since ? Math.floor((Date.now() - since) / 1000) : 0;
+    return n >= 3 ? ` · ${n} s` : "";
+  };
+  setInterval(() => {
+    const p = state.progress;
+    if (p && !p.done && !$("#view-progress").hidden &&
+        [...p.cards.values()].some((c) => Object.values(c.steps).some((x) => x.state === "active"))) renderProgress();
+    if (bulkView.since && !$("#view-health").hidden) drawBulkCurrent();
+  }, 1000);
+
   function renderProgress() {
     const p = state.progress;
     if (!p) return;
@@ -699,7 +711,7 @@
       const showSteps = st !== "wait";
       const steps = Object.entries(c.steps).map(([name, s]) => {
         const label = s.text || (name === "arr" ? `Ask ${p.labels.arrName || "Radarr/Sonarr"} to re-download` : STEP_LABELS[name]);
-        return `<li class="step step--${s.state}"><span class="step__dot"></span><span>${esc(label)}</span></li>`;
+        return `<li class="step step--${s.state}"><span class="step__dot"></span><span>${esc(label)}${s.state === "active" ? elapsed(s.since) : ""}</span></li>`;
       }).join("");
       return `<article class="prog${st === "active" ? " prog--active" : ""}">
         <div class="prog__head">${stillHtml(c.thumb, "still still--sm")}
@@ -723,7 +735,7 @@
       p.cards.set(ev.key, c);
     }
     if (!c.steps[ev.step]) c.steps[ev.step] = { state: "wait", text: "" };
-    c.steps[ev.step] = { state: ev.state, text: ev.text || "" };
+    c.steps[ev.step] = { state: ev.state, text: ev.text || "", since: ev.state === "active" ? Date.now() : null };
     if (ev.state === "skipped" || ev.state === "error") {
       Object.keys(c.steps).forEach((s) => { if (c.steps[s].state === "wait") c.steps[s].state = "skip-wait"; });
     }
@@ -738,6 +750,7 @@
     else title = s.removed ? `Removed ${plural(s.removed, "missing file")}` : "Nothing was removed";
     const lines = [];
     if (s.skipped) lines.push(`${plural(s.skipped, "file")} left alone after re-checking.`);
+    if (s.timed_out) lines.push(`${plural(s.timed_out, "file")} left alone because Plex didn't answer its file check in time. Try ${s.timed_out === 1 ? "it" : "them"} again later.`);
     if (s.errors || s.aborted) { cls = "summary summary--warn"; if (s.reason) lines.push(`Stopped: ${s.reason}`); }
     if (s.arr) lines.push(s.arr);
     if (s.health && s.health.length) {
@@ -837,6 +850,7 @@
 
   // ── Health: library-wide scan (read-only) ──────────────────────────
   const HEALTH_LIBS_KEY = "pum.healthLibs";
+  const bulkView = { title: "", since: null, text: "" };
   const health = { libs: [], selected: null, latest: null, filter: "all", following: null, flash: null };
 
   async function loadHealth() {
@@ -1076,6 +1090,10 @@
   });
   $("#btn-bulk-close").addEventListener("click", () => { $("#health-bulk").hidden = true; renderHealthResults(); });
 
+  function drawBulkCurrent() {
+    if (!bulkView.title) return;
+    $("#bulk-current").textContent = bulkView.title + (bulkView.text ? ` · ${bulkView.text}` : "") + elapsed(bulkView.since);
+  }
   function followBulk(jobId, total, dryRun) {
     health.following = jobId;
     $("#health-bulk").hidden = false;
@@ -1090,12 +1108,15 @@
       $("#bulk-fill").style.width = pct + "%";
       $("#bulk-count").textContent = `${ev.done} of ${ev.total}`;
       $("#bulk-togo").textContent = ev.total - ev.done ? `${ev.total - ev.done} to go` : "";
+      bulkView.title = ev.phase === "working" ? `${ev.title} · ${ev.library}` : "";
+      bulkView.text = ""; bulkView.since = ev.phase === "working" ? Date.now() : null;
       $("#bulk-current").textContent = ev.phase === "arr" ? "Asking Radarr/Sonarr…"
-        : ev.phase === "working" ? `${ev.title} · ${ev.library}` : (ev.done >= ev.total ? "All titles done" : "");
+        : ev.phase === "working" ? bulkView.title : (ev.done >= ev.total ? "All titles done" : "");
       const bits = [`${plural(ev.removed, "file")} ${dryRun ? "would be removed" : "removed"}`];
       if (ev.skipped) bits.push(`${ev.skipped} left alone after re-checking`);
       if (ev.left_only_copy) bits.push(`${plural(ev.left_only_copy, "only copy", "only copies")} left for you`);
       if (ev.errors) bits.push(`${plural(ev.errors, "error")}`);
+      if (ev.timed_out && ev.timed_out.length) bits.push(`${plural(ev.timed_out.length, "title")} skipped, Plex didn't answer`);
       $("#bulk-stats").textContent = bits.join(" · ");
     };
     draw({ done: 0, total: total || 0, removed: 0, phase: "" });
@@ -1108,6 +1129,7 @@
       settled = true;
       if (es) es.close();
       health.following = null;
+      bulkView.title = ""; bulkView.since = null;
       $("#btn-bulk-stop").hidden = true;
       $("#btn-bulk-close").hidden = false;
       $("#btn-scan").disabled = false;
@@ -1123,6 +1145,13 @@
         draw(ev);
         if (ev.phase === "done" && !dryRun) refreshList();     // watch fixed titles drop off
       });
+      es.addEventListener("bulk_step", (e) => {
+        track(e);
+        const ev = JSON.parse(e.data);
+        if (ev.state !== "active" || !bulkView.title) return;
+        bulkView.text = ev.text || ""; bulkView.since = Date.now();
+        drawBulkCurrent();
+      });
       es.addEventListener("bulk_summary", (e) => {
         track(e);
         const s = JSON.parse(e.data);
@@ -1131,6 +1160,7 @@
         $("#bulk-head").textContent = s.stopped ? "Stopped" : (s.dry_run ? "Practice run finished" : "Finished");
         const extra = [];
         if (!s.dry_run && s.fixed_titles) extra.push(`${plural(s.fixed_titles, "title")} fixed and off the list.`);
+        if (s.timed_out && s.timed_out.length) extra.push(`Plex didn't answer in time for ${s.timed_out.join(", ")}; left alone, try ${s.timed_out.length === 1 ? "it" : "them"} individually later.`);
         if (s.stopped) extra.push(s.stopped);
         if (s.arr) extra.push(s.arr);
         if (extra.length) $("#bulk-stats").textContent += " · " + extra.join(" ");

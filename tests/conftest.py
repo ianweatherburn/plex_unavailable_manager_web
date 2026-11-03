@@ -21,6 +21,7 @@ class FakePlex:
         self.delete_status = 200
         self.section_titles = {1: "Shows", 2: "Movies", 3: "Shows 4K"}
         self.listing_has_media = True
+        self.timeout_when = None      # callable(request) -> bool: simulate Plex not answering
 
     def add_show(self, rk, title="Show", library="Shows"):
         self.items[rk] = {"ratingKey": str(rk), "type": "show", "title": title, "year": 2021,
@@ -38,6 +39,11 @@ class FakePlex:
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append((request.method, request.url.path))
+        if self.timeout_when and self.timeout_when(request):
+            if request.method == "DELETE" and getattr(self, "delete_then_timeout", False):
+                rk, mid = int(request.url.path.split("/")[3]), int(request.url.path.split("/")[5])
+                self.items[rk]["Media"] = [m for m in self.items[rk]["Media"] if int(m["id"]) != mid]
+            raise httpx.ReadTimeout("timed out", request=request)
         parts = request.url.path.strip("/").split("/")
         if request.method == "GET" and parts[:2] == ["library", "sections"] and len(parts) == 4 and parts[3] == "all":
             q = request.url.params
