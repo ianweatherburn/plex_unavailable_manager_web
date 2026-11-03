@@ -400,3 +400,6 @@ a:hover { color: var(--accent-hi); }
 .bk-list li { display: flex; justify-content: space-between; gap: 12px; font-size: 0.95rem; }
 .bk-list li span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bk-list li .muted { flex-shrink: 0; }
+
+.hrow__mark { margin-right: 6px; font-size: 0.95em; }
+.hrow__sub--last { color: var(--bad-text); }

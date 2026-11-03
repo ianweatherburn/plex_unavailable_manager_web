@@ -1005,17 +1005,23 @@
       const miss = r.type === "movie"
         ? (r.missing_files === 1 ? "Missing file" : `${r.missing_files} missing files`)
         : `${plural(r.missing_files, "missing file")}${r.seasons && r.seasons.length ? ` in ${r.seasons.map((n) => "S" + String(n).padStart(2, "0")).join(", ")}` : ""}`;
-      const sub = r.type === "movie"
-        ? (r.with_good_copy ? "A good copy remains" : "Only copy · leaves Plex if removed")
-        : [r.with_good_copy ? `${plural(r.with_good_copy, "episode")} with a good copy` : "",
-           r.only_copy ? `${plural(r.only_copy, "episode")} only copy` : ""].filter(Boolean).join(" · ");
+      const lastCopy = (r.only_copy || 0) > 0;
+      const mark = lastCopy
+        ? `<span class="hrow__mark" role="img" aria-label="Last copy" title="Plex has no other copy: cleaning up removes ${r.type === "movie" ? "this movie" : "these episodes"} from the library">☠️</span>`
+        : `<span class="hrow__mark" role="img" aria-label="Good copy remains" title="A good copy remains: cleaning up keeps it in the library">⚠️</span>`;
+      const good = r.type === "movie" ? (r.with_good_copy ? "A good copy remains" : "")
+        : (r.with_good_copy ? `${plural(r.with_good_copy, "episode")} with a good copy` : "");
+      const last = !lastCopy ? ""
+        : r.type === "movie" ? "Last copy · cleaning up removes this movie from the library"
+        : `${plural(r.only_copy, "episode")} with no other copy · cleaning up removes ${r.only_copy === 1 ? "it" : "them"} from the library`;
       return `<button type="button" class="hrow" data-hkey="${r.rating_key}">
         <div class="poster">${posterHtml(r.thumb, r.title, 92, 138)}</div>
         <span class="hrow__text">
-          <span class="hrow__title">${esc(r.title)}</span>
+          <span class="hrow__title">${mark}${esc(r.title)}</span>
           <span class="hrow__meta"><span class="hrow__lib">${esc(r.library)}</span>${r.year ? esc(r.year) : ""}</span>
           <span class="hrow__miss">${esc(miss)}</span>
-          ${sub ? `<span class="hrow__sub">${esc(sub)}</span>` : ""}
+          ${good ? `<span class="hrow__sub">${esc(good)}</span>` : ""}
+          ${last ? `<span class="hrow__sub hrow__sub--last">${esc(last)}</span>` : ""}
         </span>
         <svg class="ico ep__chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>`;
     }).join("");
