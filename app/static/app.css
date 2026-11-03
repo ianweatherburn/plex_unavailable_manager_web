@@ -210,7 +210,9 @@ a:hover { color: var(--accent-hi); }
 .ver input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--accent); flex-shrink: 0; }
 .ver__text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .ver__label { font-size: 14px; font-weight: 600; }
-.ver__detail { font-size: 12px; }
+.ver__detail { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ver__status { font-weight: 600; }
+.ver__file { opacity: .85; }
 .ver--missing .ver__detail { color: var(--bad-text); }
 .ver--ok .ver__detail { color: var(--ok-text); }
 .ver--ok .ico { color: var(--ok); }

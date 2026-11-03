@@ -301,6 +301,11 @@
     }
   }
   $("#btn-check").addEventListener("click", runCheck);
+  let resizeTimer = null;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => { if (!$("#view-item").hidden && state.item) renderItem(); }, 200);
+  });
 
   function allVersions() {
     const out = [];
@@ -396,28 +401,66 @@
     </article>`;
   }
 
+  // File name for a version, shortened in the MIDDLE so the start (title, episode) and the end
+  // (release group, extension) both stay visible. Phones get a shorter budget than desktops.
+  function baseName(path) { return String(path || "").split(/[\\/]/).pop(); }
+  function midTrim(text, max) {
+    if (text.length <= max) return text;
+    const tail = Math.ceil((max - 1) * 0.55), head = max - 1 - tail;
+    return `${text.slice(0, head)}…${text.slice(-tail)}`;
+  }
+  // Drop what the card already shows (show/movie title, year, SxxEyy, episode title) so the space
+  // goes to what tells copies apart: quality tags and release group. Falls back to the full name.
+  const reEsc = (t) => String(t || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  function distinctive(name, ep) {
+    let n = name;
+    const title = state.item?.item.title;
+    const sep = "[\\s._-]*";
+    if (title) n = n.replace(new RegExp(`^${reEsc(title).replace(/\\? /g, "[\\s._]")}${sep}(\\(?\\d{4}\\)?)?${sep}`, "i"), "");
+    if (ep && ep.season != null && ep.index != null) {
+      const se = `S0*${ep.season}E0*${ep.index}`;
+      n = n.replace(new RegExp(`^${se}${sep}`, "i"), "");
+      if (ep.title) n = n.replace(new RegExp(`^${reEsc(ep.title).replace(/\\? /g, "[\\s._]")}${sep}`, "i"), "");
+    }
+    n = n.trim().length >= 6 ? n.trim() : name;
+    return n.replace(/\.(mkv|mp4|m4v|avi|ts|m2ts|mov|wmv|webm)$/i, "");  // container is on line 1
+  }
+  function fileLine(v, ep, used = 0) {
+    const names = v.parts.map((p) => distinctive(baseName(p.file), ep)).filter(Boolean);
+    if (!names.length) return "";
+    // "Plays fine · " / "Missing · " take ~12 of the ~42 characters a phone row fits at 12px.
+    const budget = (window.innerWidth < 500 ? Math.floor((window.innerWidth - 110) / 7) - 12
+      : window.innerWidth < 900 ? 56 : 80) - used;
+    if (budget < 12) return "";  // no room: the full name stays in the tooltip
+    return midTrim(names[0], budget) + (names.length > 1 ? ` +${names.length - 1} more` : "");
+  }
+  function fullInfo(v) {
+    return [v.detail, ...v.parts.map((p) => p.file + (p.target ? `\n  → ${p.target}` : ""))].join("\n");
+  }
+
   function verRow(ep, v) {
     const key = vkey(v);
     const label = multiLib() && v.library ? `${v.library} · ${v.label}` : v.label;
+    const file = esc(fileLine(v, ep));
+    const tip = esc(fullInfo(v));
     if (v.deletable) {
       const sameCopyOk = ep.versions.some((x) => x !== v && x.rating_key === v.rating_key && x.class === "available");
       const elsewhere = [...new Set(ep.versions.filter((x) => x.rating_key !== v.rating_key && x.class === "available").map((x) => x.library))];
-      const detail = sameCopyOk ? v.detail
-        : elsewhere.length ? `${v.detail.split(" · ")[0]} · leaves ${v.library}, still in ${elsewhere.join(", ")}`
-        : `${v.detail.split(" · ")[0]} · leaves Plex until re-downloaded`;
-      return `<label class="ver ver--missing">
+      const note = sameCopyOk ? "" : elsewhere.length ? ` · leaves ${v.library}` : " · leaves Plex";
+      const mfile = esc(fileLine(v, ep, note.length));
+      return `<label class="ver ver--missing" title="${tip}">
         <input type="checkbox" data-sel="${key}"${state.selected.has(key) ? " checked" : ""}>
         <span class="ver__text"><span class="ver__label">${esc(label)}</span>
-        <span class="ver__detail">${esc(detail)}</span></span></label>`;
+        <span class="ver__detail"><span class="ver__status">Missing${esc(note)}</span>${mfile ? ` · <span class="ver__file">${mfile}</span>` : ""}</span></span></label>`;
     }
     if (v.class === "available") {
-      return `<div class="ver ver--ok">
-        <svg class="ico" viewBox="0 0 24 24" role="img" aria-label="Available"><path d="M5 12l5 5 9-10"/></svg>
+      return `<div class="ver ver--ok" title="${tip}">
+        <svg class="ico" viewBox="0 0 24 24" role="img" aria-label="Plays fine"><path d="M5 12l5 5 9-10"/></svg>
         <span class="ver__text"><span class="ver__label">${esc(label)}</span>
-        <span class="ver__detail">${esc(v.detail)} · kept</span></span></div>`;
+        <span class="ver__detail"><span class="ver__status">Plays fine</span>${file ? ` · <span class="ver__file">${file}</span>` : ""}</span></span></div>`;
     }
     const path = v.parts.map((p) => p.file).join("\n");
-    return `<div class="ver ver--blocked">
+    return `<div class="ver ver--blocked" title="${tip}">
       <svg class="ico" viewBox="0 0 24 24" role="img" aria-label="Needs a manual look"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><path d="M12 16h.01"/></svg>
       <span class="ver__text"><span class="ver__label">${esc(label)}</span>
       <span class="ver__detail">${esc(v.detail)} · left alone</span>
