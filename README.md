@@ -309,8 +309,9 @@ Your `.env` on the server is local to the server and is never overwritten by
   `UPDATE_LIBRARY_BEFORE_SCANNING`, `PLEX_SCAN_TIMEOUT`, `MEDIA_HOST_PATH`, `MEDIA_CONTAINER_PATH`.
 - **Radarr/Sonarr refresh:** after every real removal (Plex record and broken link both gone), the
   title is refreshed in Radarr (movies) or Sonarr (shows), as the TUI did. The review sheet's
-  "Re-download" switch adds monitor + search on top. `REFRESH_ARR_AFTER_PURGE=false` turns the
-  refresh off when the switch is off.
+  "Re-download" switch adds monitor + search on top. Settings → "Refresh Radarr/Sonarr after
+  removal" turns the refresh off when re-download is off (its starting value comes from
+  `REFRESH_ARR_AFTER_PURGE`, default true). The refresh is per movie / per show, never per episode.
 
 ## Tests
 

@@ -364,12 +364,18 @@ class JobManager:
     def _settings_path(self) -> str:
         return os.path.join(os.path.dirname(self.config.audit_db) or ".", "settings.json")
 
+    def _settings_defaults(self) -> dict:
+        # refresh_after_removal starts from REFRESH_ARR_AFTER_PURGE (default true); the Settings page
+        # then overrides it for every device.
+        return {**self.SETTINGS_DEFAULTS, "refresh_after_removal": bool(self.config.refresh_arr_after_purge)}
+
     def get_settings(self) -> dict:
-        settings = dict(self.SETTINGS_DEFAULTS)
+        defaults = self._settings_defaults()
+        settings = dict(defaults)
         try:
             with open(self._settings_path(), encoding="utf-8") as f:
                 stored = json.load(f)
-            settings.update({k: v for k, v in stored.items() if k in self.SETTINGS_DEFAULTS})
+            settings.update({k: v for k, v in stored.items() if k in defaults})
         except FileNotFoundError:
             pass
         except Exception as e:  # unreadable file: fall back to defaults, never fail the page
@@ -378,7 +384,7 @@ class JobManager:
 
     def update_settings(self, changes: dict) -> dict:
         settings = self.get_settings()
-        for key, default in self.SETTINGS_DEFAULTS.items():
+        for key, default in self._settings_defaults().items():
             if key in changes:
                 if not isinstance(changes[key], type(default)):
                     raise ValueError(f"{key} must be {type(default).__name__}")
@@ -779,11 +785,13 @@ class JobManager:
             # After every live removal (Plex + disk done), Radarr/Sonarr are asked to refresh the title so
             # they see the file is gone, as the TUI did. The "Re-download" switch only decides whether
             # they are also asked to monitor and search for a replacement.
-            if removed and not dry_run and (redownload or self.config.refresh_arr_after_purge):
+            refresh = self.get_settings()["refresh_after_removal"]
+            if removed and not dry_run and (redownload or refresh):
                 arr_note = await self._arr_followup(job, result.batch_id, removed, redownload)
             elif removed and not dry_run:
-                job.log(f"[ARR] REFRESH_ARR_AFTER_PURGE=false and re-download off; {self._arr_names(removed)} not contacted.")
-            elif dry_run and result.removed:
+                job.log(f"[ARR] Refresh after removal is off in Settings and re-download is off; "
+                        f"{self._arr_names(removed)} not contacted.")
+            elif dry_run and result.removed and (redownload or refresh):
                 what = "rescan and search" if redownload else "rescan"
                 arr_note = f"Would ask {self._arr_names(result.removed)} to {what}."
                 for o in result.removed:
@@ -963,7 +971,7 @@ class JobManager:
                                               "library": row["library"], "phase": "done"})
 
             arr_note = None
-            if all_removed and not dry_run and (redownload or self.config.refresh_arr_after_purge):
+            if all_removed and not dry_run and (redownload or self.get_settings()["refresh_after_removal"]):
                 job._record("bulk_progress", {**tally, "index": tally["done"], "title": "", "library": "",
                                               "phase": "arr", "arr_name": self._arr_names(all_removed)})
                 arr_note = await self._arr_followup(job, last_batch or "bulk", all_removed, redownload)

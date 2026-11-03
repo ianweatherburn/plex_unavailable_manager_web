@@ -35,7 +35,7 @@
     stream: null,
     streamJobId: null,
     autoMode: false,
-    settings: { redownload_default: true },  // app-wide, from /api/settings
+    settings: { redownload_default: true, refresh_after_removal: true },  // app-wide, from /api/settings
     progress: null,                        // {jobId, title, itemKey, cards: Map}
   };
 
@@ -635,7 +635,7 @@
     const seasons = [...new Set(leave.concat(keep).map((g) => g.ep.season))].filter((s) => s !== null && s !== undefined);
     $("#rv-redownload-sub").textContent = (isMovie ? "On: refresh, monitor, then search"
       : `On: refresh, monitor ${seasons.map((s) => "S" + s).join(", ") || "the season"}, then search`)
-      + ` · Off: ${arrName()} is only refreshed`
+      + (state.settings.refresh_after_removal ? ` · Off: ${arrName()} is only refreshed` : ` · Off: ${arrName()} isn't contacted`)
       + (multiLib() ? " · each library uses its own instance" : "");
 
     const ack = $("#rv-ack");
@@ -709,7 +709,7 @@
 
   function beginProgress(jobId, labels) {
     const cards = new Map();
-    const steps = ["check", "unlink", "plex", "arr"];   // Radarr/Sonarr always refresh; search only if switched on
+    const steps = ["check", "unlink", "plex"].concat(labels.redownload || state.settings.refresh_after_removal ? ["arr"] : []);
     labels.items.forEach((it) => cards.set(it.key, { ...it, steps: Object.fromEntries(steps.map((s) => [s, { state: "wait", text: "" }])) }));
     state.progress = { jobId, labels, cards, done: false, fromHealth: state.origin === "health" };
     $("#prog-eyebrow").textContent = labels.title || "";
@@ -1520,7 +1520,18 @@
     try { state.settings = { ...state.settings, ...(await api("/api/settings")).settings }; } catch (_) {}
     $("#redownload-default").checked = state.settings.redownload_default;
     $("#set-redownload-row").hidden = searchMode === "off";
+    $("#refresh-default").checked = state.settings.refresh_after_removal;
   }
+  $("#refresh-default").addEventListener("change", async (e) => {
+    const value = e.target.checked;
+    try {
+      state.settings = (await api("/api/settings", { refresh_after_removal: value })).settings;
+      toast(value ? "Radarr/Sonarr will be refreshed after every removal." : "Radarr/Sonarr will only be contacted when re-download is on.");
+    } catch (err) {
+      e.target.checked = !value;
+      toast(err.message, true);
+    }
+  });
   $("#redownload-default").addEventListener("change", async (e) => {
     const value = e.target.checked;
     try {

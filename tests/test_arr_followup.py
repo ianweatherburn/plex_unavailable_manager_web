@@ -125,16 +125,17 @@ def test_settings_persist_and_validate(monkeypatch, tmp_path):
     import json
     import pytest
     m, _ = _manager(monkeypatch, tmp_path, _gone)
-    assert m.get_settings() == {"redownload_default": True}
-    assert m.update_settings({"redownload_default": False, "unknown": 1}) == {"redownload_default": False}
-    assert json.loads((tmp_path / "settings.json").read_text()) == {"redownload_default": False}
+    assert m.get_settings() == {"redownload_default": True, "refresh_after_removal": True}
+    assert m.update_settings({"redownload_default": False, "unknown": 1}) == {"redownload_default": False,
+                                                                              "refresh_after_removal": True}
+    assert json.loads((tmp_path / "settings.json").read_text())["redownload_default"] is False
     from core.config import Config
     from app.job_manager import JobManager
-    assert JobManager(Config()).get_settings() == {"redownload_default": False}   # survives restart
+    assert JobManager(Config()).get_settings()["redownload_default"] is False   # survives restart
     with pytest.raises(ValueError):
         m.update_settings({"redownload_default": "no"})
     (tmp_path / "settings.json").write_text("{broken")
-    assert m.get_settings() == {"redownload_default": True}   # unreadable file -> defaults
+    assert m.get_settings() == {"redownload_default": True, "refresh_after_removal": True}   # unreadable -> defaults
 
 
 def test_two_versions_of_one_movie_one_arr_request(monkeypatch, tmp_path):
@@ -191,3 +192,17 @@ def test_refresh_only_when_switch_off(monkeypatch, tmp_path):
     note = asyncio.run(run())
     assert len(seen.calls) == 1 and searched == []              # refreshed, nothing searched
     assert note == "Refreshed in Radarr (no re-download requested)"
+
+
+def test_refresh_setting_off_skips_arr_when_redownload_off(monkeypatch, tmp_path, fake_plex, plex_client, lib):
+    import json
+    (tmp_path / "settings.json").write_text(json.dumps({"refresh_after_removal": False}))
+    _, called, plex = _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload=False)
+    assert called == [] and plex.deletes == [("DELETE", "/library/metadata/7/media/72")]
+
+
+def test_refresh_setting_off_still_refreshes_when_redownload_on(monkeypatch, tmp_path, fake_plex, plex_client, lib):
+    import json
+    (tmp_path / "settings.json").write_text(json.dumps({"refresh_after_removal": False}))
+    _, called, _ = _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload=True)
+    assert len(called) == 1 and called[0][3] is True
