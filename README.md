@@ -306,9 +306,11 @@ Your `.env` on the server is local to the server and is never overwritten by
   file, review once, remove, then Radarr/Sonarr rescan, monitor and search.
 - **Port** defaults to 33400.
 - **Removed settings:** `SCAN_USE_LOCAL_FILECHECK`, `SCAN_FILECHECK_TIMEOUT`, `SCAN_CHECK_ZERO_BYTE`,
-  `UPDATE_LIBRARY_BEFORE_SCANNING`, `PLEX_SCAN_TIMEOUT`, `MEDIA_HOST_PATH`, `MEDIA_CONTAINER_PATH`,
-  `REFRESH_ARR_AFTER_PURGE` (the review sheet's re-download switch now decides whether Radarr/Sonarr
-  are contacted at all; off means no rescan and no debounce wait).
+  `UPDATE_LIBRARY_BEFORE_SCANNING`, `PLEX_SCAN_TIMEOUT`, `MEDIA_HOST_PATH`, `MEDIA_CONTAINER_PATH`.
+- **Radarr/Sonarr refresh:** after every real removal (Plex record and broken link both gone), the
+  title is refreshed in Radarr (movies) or Sonarr (shows), as the TUI did. The review sheet's
+  "Re-download" switch adds monitor + search on top. `REFRESH_ARR_AFTER_PURGE=false` turns the
+  refresh off when the switch is off.
 
 ## Tests
 

@@ -776,18 +776,20 @@ class JobManager:
             removed = [o for o in result.outcomes if o.status == "deleted"]
             health_updates = await self._refresh_scan(job, removed) if removed and not dry_run else []
             arr_note = None
-            # The review sheet's "Re-download with Radarr/Sonarr" switch is the only thing that decides
-            # whether Radarr/Sonarr are contacted. Switch off: no lookup, no rescan, no debounce wait.
-            if removed and not dry_run and redownload:
+            # After every live removal (Plex + disk done), Radarr/Sonarr are asked to refresh the title so
+            # they see the file is gone, as the TUI did. The "Re-download" switch only decides whether
+            # they are also asked to monitor and search for a replacement.
+            if removed and not dry_run and (redownload or self.config.refresh_arr_after_purge):
                 arr_note = await self._arr_followup(job, result.batch_id, removed, redownload)
             elif removed and not dry_run:
-                job.log(f"[ARR] Re-download switched off; {self._arr_names(removed)} not contacted.")
-            elif dry_run and result.removed and redownload:
-                arr_note = f"Would ask {self._arr_names(result.removed)} to rescan and search."
+                job.log(f"[ARR] REFRESH_ARR_AFTER_PURGE=false and re-download off; {self._arr_names(removed)} not contacted.")
+            elif dry_run and result.removed:
+                what = "rescan and search" if redownload else "rescan"
+                arr_note = f"Would ask {self._arr_names(result.removed)} to {what}."
                 for o in result.removed:
                     job._record("step", {"key": f"{o.selection.rating_key}:{o.selection.media_id}",
                                          "step": "arr", "state": "done",
-                                         "text": f"Would ask {self._arr_of(o.item)} to rescan and search"})
+                                         "text": f"Would ask {self._arr_of(o.item)} to {what}"})
 
             await job.emit("summary", {
                 "dry_run": dry_run,
@@ -961,12 +963,10 @@ class JobManager:
                                               "library": row["library"], "phase": "done"})
 
             arr_note = None
-            if all_removed and not dry_run and redownload:
+            if all_removed and not dry_run and (redownload or self.config.refresh_arr_after_purge):
                 job._record("bulk_progress", {**tally, "index": tally["done"], "title": "", "library": "",
                                               "phase": "arr", "arr_name": self._arr_names(all_removed)})
                 arr_note = await self._arr_followup(job, last_batch or "bulk", all_removed, redownload)
-            elif all_removed and not dry_run:
-                job.log(f"[ARR] Re-download switched off; {self._arr_names(all_removed)} not contacted.")
             if stop_reason:
                 job.log(f"[WARN] Bulk fix stopped: {stop_reason}")
             await job.emit("bulk_summary", {**tally, "dry_run": dry_run, "stopped": stop_reason, "arr": arr_note})
@@ -1015,7 +1015,7 @@ class JobManager:
         and audited, never raised.
         """
         keys = [f"{o.selection.rating_key}:{o.selection.media_id}" for o in removed]
-        verb = "re-download" if redownload else "rescan"
+        verb = "refresh and re-download" if redownload else "refresh"
         for o in removed:
             job._record("step", {"key": f"{o.selection.rating_key}:{o.selection.media_id}", "step": "arr",
                                  "state": "active", "text": f"Asking {self._arr_of(o.item)} to {verb}"})
@@ -1042,10 +1042,10 @@ class JobManager:
                     await asyncio.sleep(debounce)
                 await self._refresh_arr_items(job, affected)
                 if not self._rescan_commands:
-                    note = ("{arr} has no matching entry, so nothing was re-downloaded. Add it there, "
-                            "or check LIBRARY_MAPPINGS and the API keys")
+                    note = ("{arr} has no matching entry, so nothing was refreshed" + (" or re-downloaded" if redownload else "")
+                            + ". Add it there, or check LIBRARY_MAPPINGS and the API keys")
                 else:
-                    note = "Rescanned in {arr}"
+                    note = "Refreshed in {arr}" + ("" if redownload else " (no re-download requested)")
                 if redownload and self._rescan_commands:
                     self.purged_items = {}
                     for key, (obj, lib) in affected.items():

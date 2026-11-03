@@ -633,8 +633,9 @@
     $("#rv-redownload").checked = searchMode !== "off" && state.settings.redownload_default;
     $("#rv-redownload-title").textContent = `Re-download with ${arrName()}`;
     const seasons = [...new Set(leave.concat(keep).map((g) => g.ep.season))].filter((s) => s !== null && s !== undefined);
-    $("#rv-redownload-sub").textContent = (isMovie ? "Rescan, monitor, then search"
-      : `Rescan, monitor ${seasons.map((s) => "S" + s).join(", ") || "the season"}, then search`)
+    $("#rv-redownload-sub").textContent = (isMovie ? "On: refresh, monitor, then search"
+      : `On: refresh, monitor ${seasons.map((s) => "S" + s).join(", ") || "the season"}, then search`)
+      + ` · Off: ${arrName()} is only refreshed`
       + (multiLib() ? " · each library uses its own instance" : "");
 
     const ack = $("#rv-ack");
@@ -708,7 +709,7 @@
 
   function beginProgress(jobId, labels) {
     const cards = new Map();
-    const steps = ["check", "unlink", "plex"].concat(labels.redownload ? ["arr"] : []);
+    const steps = ["check", "unlink", "plex", "arr"];   // Radarr/Sonarr always refresh; search only if switched on
     labels.items.forEach((it) => cards.set(it.key, { ...it, steps: Object.fromEntries(steps.map((s) => [s, { state: "wait", text: "" }])) }));
     state.progress = { jobId, labels, cards, done: false, fromHealth: state.origin === "health" };
     $("#prog-eyebrow").textContent = labels.title || "";
@@ -752,7 +753,8 @@
       if (st === "done" || st === "error" || st === "skipped") finished++;
       const showSteps = st !== "wait";
       const steps = Object.entries(c.steps).map(([name, s]) => {
-        const label = s.text || (name === "arr" ? `Ask ${p.labels.arrName || "Radarr/Sonarr"} to re-download` : STEP_LABELS[name]);
+        const label = s.text || (name === "arr"
+          ? `Ask ${p.labels.arrName || "Radarr/Sonarr"} to ${p.labels.redownload ? "refresh and re-download" : "refresh"}` : STEP_LABELS[name]);
         return `<li class="step step--${s.state}"><span class="step__dot"></span><span>${esc(label)}${s.state === "active" ? elapsed(s.since) : ""}</span></li>`;
       }).join("");
       return `<article class="prog${st === "active" ? " prog--active" : ""}">

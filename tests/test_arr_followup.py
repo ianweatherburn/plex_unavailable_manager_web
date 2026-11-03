@@ -1,5 +1,6 @@
 """The Radarr/Sonarr follow-up must not depend on the removed item still existing in Plex."""
 import asyncio
+import os
 from types import SimpleNamespace
 
 from core.safety.plex_guard import PlexItem, PlexMedia, PlexPart
@@ -53,7 +54,7 @@ def test_movie_whose_last_file_was_removed(monkeypatch, tmp_path):
 
     note = asyncio.run(run())
     assert seen.calls == [{271657: ("Lucky Strike", 2020, "12345", "Movies")}]
-    assert note == "Rescanned in Radarr"
+    assert note == "Refreshed in Radarr (no re-download requested)"
 
 
 def test_episode_whose_show_is_gone_falls_back_to_title(monkeypatch, tmp_path):
@@ -69,7 +70,7 @@ def test_episode_whose_show_is_gone_falls_back_to_title(monkeypatch, tmp_path):
 
     note = asyncio.run(run())
     assert seen.calls == [{10: ("Copper Hollow", None, None, "Shows")}]
-    assert note == "Rescanned in Sonarr"
+    assert note == "Refreshed in Sonarr (no re-download requested)"
 
 
 def _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload):
@@ -87,10 +88,12 @@ def _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload):
     monkeypatch.setattr(m, "target_index", lambda: lib.guard().index)
     monkeypatch.setattr(m, "fs_guard", lambda index=None: lib.guard())
     monkeypatch.setattr(m, "storage_ok", lambda index: (True, ""))
-    called = []
+    called, seen_deletes = [], []
+    fake_plex.seen_deletes = seen_deletes
 
     async def followup(*a, **k):
         called.append(a)
+        seen_deletes.append(list(fake_plex.deletes))      # what Plex had been asked by then
         return "arr ran"
 
     monkeypatch.setattr(m, "_arr_followup", followup)
@@ -105,11 +108,12 @@ def _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload):
     return asyncio.run(run()), called, fake_plex
 
 
-def test_switch_off_never_contacts_arr(monkeypatch, tmp_path, fake_plex, plex_client, lib):
-    took, called, plex = _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload=False)
-    assert called == []
+def test_switch_off_still_refreshes_arr_after_removal(monkeypatch, tmp_path, fake_plex, plex_client, lib):
+    _, called, plex = _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload=False)
     assert plex.deletes == [("DELETE", "/library/metadata/7/media/72")]
-    assert took < 2
+    assert len(called) == 1 and called[0][3] is False          # follow-up ran, without re-download
+    assert plex.seen_deletes == [[("DELETE", "/library/metadata/7/media/72")]]   # only after the Plex removal
+    assert not os.path.lexists(lib.path + "/S/e.bad.mkv")                        # and the broken link is gone
 
 
 def test_switch_on_runs_arr(monkeypatch, tmp_path, fake_plex, plex_client, lib):
@@ -165,3 +169,25 @@ def test_two_versions_of_one_movie_one_arr_request(monkeypatch, tmp_path):
 
     assert len(seen.calls) == 1 and list(seen.calls[0]) == [500]
     assert tracked == [500] and len(searched) == 1
+
+
+def test_refresh_only_when_switch_off(monkeypatch, tmp_path):
+    m, seen = _manager(monkeypatch, tmp_path, _gone)
+    searched = []
+
+    async def no_search(*a, **k):
+        searched.append(a)
+    monkeypatch.setattr(m, "_track_purged_item_for_search", no_search)
+    monkeypatch.setattr(m, "_search_arr", no_search)
+    movie = PlexItem(rating_key=5, type="movie", title="Notting Hill", grandparent_title=None,
+                     grandparent_rating_key=None, parent_index=None, index=None, library_section_id=2,
+                     library_section_title="Movies", year=1999,
+                     media=[PlexMedia(1, [PlexPart(1, "/mnt/plex/movies/Notting Hill (1999) {tmdb-509}/a.mkv", None, False, False)])])
+    out = SimpleNamespace(selection=SimpleNamespace(rating_key=5, media_id=1), item=movie)
+
+    async def run():
+        from app.job_manager import Job
+        return await m._arr_followup(Job("j", "remove"), "b", [out], redownload=False)
+    note = asyncio.run(run())
+    assert len(seen.calls) == 1 and searched == []              # refreshed, nothing searched
+    assert note == "Refreshed in Radarr (no re-download requested)"
