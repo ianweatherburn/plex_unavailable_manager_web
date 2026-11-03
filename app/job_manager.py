@@ -306,20 +306,7 @@ class JobManager:
                 section_items = await asyncio.to_thread(section.all)
             except Exception as e:
                 return {"ok": False, "error": f"Failed to load items from '{section.title}': {e}"}
-            for obj in section_items:
-                items.append({
-                    "id": str(obj.ratingKey),
-                    "title": obj.title,
-                    "original_title": getattr(obj, "originalTitle", None),  # also searchable
-                    "year": getattr(obj, "year", None),
-                    "library_name": section.title,
-                    "thumb": getattr(obj, "thumb", None),
-                    # Plex's own match id: identical for the same title in Shows and Shows 4K. Used to
-                    # show those twins as one poster. Unmatched/local items never merge.
-                    "guid": _match_guid(getattr(obj, "guid", None)),
-                    "seasons": getattr(obj, "childCount", None) if media_type == "show" else None,
-                    "sort_key": (getattr(obj, "titleSort", None) or obj.title).lower(),
-                })
+            items.extend(library_item(obj, section.title, media_type) for obj in section_items)
         items.sort(key=lambda x: x["sort_key"])
         self._library_cache[media_type] = items
         return {
@@ -993,6 +980,38 @@ class JobManager:
         self.purged_items = {}
         self._rescan_commands = {}
         await job.emit("arr_search_result", {"pending_arr_search": 0})
+
+
+def _raw(obj, key):
+    """Read an attribute exactly as Plex sent it in the listing.
+
+    Never use getattr() on plexapi list items for optional fields: when a value is missing
+    (e.g. originalTitle, or a title with no year/poster) plexapi silently re-fetches the whole
+    item from Plex, one request per item, which made large libraries take ~10 s to load.
+    """
+    data = getattr(obj, "_data", None)
+    if data is None:
+        return None
+    return data.attrib.get(key)
+
+
+def library_item(obj, library_name: str, media_type: str) -> dict:
+    title = _raw(obj, "title") or ""
+    year = _raw(obj, "year")
+    seasons = _raw(obj, "childCount") if media_type == "show" else None
+    return {
+        "id": str(_raw(obj, "ratingKey")),
+        "title": title,
+        "original_title": _raw(obj, "originalTitle"),            # also searchable
+        "year": int(year) if year and str(year).isdigit() else None,
+        "library_name": library_name,
+        "thumb": _raw(obj, "thumb"),
+        # Plex's own match id: identical for the same title in Shows and Shows 4K. Used to show
+        # those twins as one poster. Unmatched/local items never merge.
+        "guid": _match_guid(_raw(obj, "guid")),
+        "seasons": int(seasons) if seasons and str(seasons).isdigit() else None,
+        "sort_key": (_raw(obj, "titleSort") or title).lower(),
+    }
 
 
 def _match_guid(guid):
