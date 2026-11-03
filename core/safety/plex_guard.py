@@ -78,6 +78,15 @@ class PlexItem:
     art: str | None = None
 
 
+def _with_section(meta: dict[str, Any], container: dict[str, Any]) -> dict[str, Any]:
+    """Plex often reports the library only on the MediaContainer (e.g. allLeaves): copy it down."""
+    out = dict(meta)
+    for k in ("librarySectionTitle", "librarySectionID"):
+        if out.get(k) is None and container.get(k) is not None:
+            out[k] = container[k]
+    return out
+
+
 def parse_item(meta: dict[str, Any]) -> PlexItem:
     media = []
     for m in meta.get("Media", []) or []:
@@ -122,7 +131,7 @@ class PlexClient:
         meta = (mc.get("Metadata") or [None])[0]
         if meta is None:
             raise LookupError(f"rating key {rating_key} not found")
-        return parse_item(meta)
+        return parse_item(_with_section(meta, mc))
 
     def children(self, rating_key: int) -> list[dict[str, Any]]:
         return self._get(f"/library/metadata/{int(rating_key)}/children").get("Metadata", [])
@@ -130,7 +139,7 @@ class PlexClient:
     def all_leaves(self, rating_key: int) -> list[PlexItem]:
         """Every episode of a show (or season) with Media/Part paths, in ONE request, no checkFiles."""
         mc = self._get(f"/library/metadata/{int(rating_key)}/allLeaves")
-        return [parse_item(m) for m in mc.get("Metadata", []) or []]
+        return [parse_item(_with_section(m, mc)) for m in mc.get("Metadata", []) or []]
 
     def image(self, src: str, width: int, height: int) -> tuple[bytes, str]:
         """Transcoded poster/still for an allow-listed Plex image path. Token never leaves the server."""

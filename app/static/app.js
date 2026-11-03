@@ -279,7 +279,7 @@
       if (state.itemKey !== key) return null;
       state.item = r;
       const meta = libraryMeta(key);
-      renderHero({ ...r.item, seasons: meta?.seasons, library: (r.item.libraries || [r.item.library]).join(" + ") });
+      renderHero({ ...r.item, seasons: meta?.seasons, library: (r.item.libraries || [r.item.library]).filter(Boolean).join(" + ") });
       const took = r.duration_ms < 1000 ? "under a second" : `${(r.duration_ms / 1000).toFixed(r.duration_ms < 10000 ? 1 : 0)} s`;
       status.textContent = `Checked just now · ${plural(r.counts.files, "file")} in ${took}`;
       // keep only selections that are still removable
@@ -309,9 +309,9 @@
     return out;
   }
   const vkey = (v) => `${v.rating_key}:${v.media_id}`;
-  const multiLib = () => (state.item?.item.libraries || []).length > 1;
+  const multiLib = () => (state.item?.item.libraries || []).filter(Boolean).length > 1;
   const resOf = (v) => v.label.split(" · ")[0];
-  const shortLabel = (v) => multiLib() ? `${resOf(v)} (${v.library})` : resOf(v);
+  const shortLabel = (v) => multiLib() && v.library ? `${resOf(v)} (${v.library})` : resOf(v);
 
   // Per episode card: which library copies disappear entirely if the selection is removed.
   function cardImpact(ep) {
@@ -398,7 +398,7 @@
 
   function verRow(ep, v) {
     const key = vkey(v);
-    const label = multiLib() ? `${v.library} · ${v.label}` : v.label;
+    const label = multiLib() && v.library ? `${v.library} · ${v.label}` : v.label;
     if (v.deletable) {
       const sameCopyOk = ep.versions.some((x) => x !== v && x.rating_key === v.rating_key && x.class === "available");
       const elsewhere = [...new Set(ep.versions.filter((x) => x.rating_key !== v.rating_key && x.class === "available").map((x) => x.library))];

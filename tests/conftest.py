@@ -41,9 +41,13 @@ class FakePlex:
             show = parts[2]
             eps = [m for m in self.items.values() if m.get("grandparentRatingKey") == show]
             # Plex never reports exists/accessible without checkFiles
-            stripped = [{**e, "Media": [{**m, "Part": [{k: v for k, v in p.items() if k not in ("exists", "accessible")}
-                                                       for p in m["Part"]]} for m in e["Media"]]} for e in eps]
-            return httpx.Response(200, json={"MediaContainer": {"Metadata": stripped}})
+            # Like real Plex: no exists/accessible without checkFiles, and the library is reported
+            # once on the container, not on each episode.
+            stripped = [{**{k: v for k, v in e.items() if k not in ("librarySectionTitle", "librarySectionID")},
+                         "Media": [{**m, "Part": [{k: v for k, v in p.items() if k not in ("exists", "accessible")}
+                                                  for p in m["Part"]]} for m in e["Media"]]} for e in eps]
+            lib = eps[0].get("librarySectionTitle") if eps else None
+            return httpx.Response(200, json={"MediaContainer": {"librarySectionTitle": lib, "Metadata": stripped}})
         if request.method == "GET" and parts[:2] == ["library", "metadata"] and len(parts) == 3:
             meta = self.items.get(int(parts[2]))
             if meta is None:

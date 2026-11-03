@@ -6,6 +6,7 @@ WebDAV mount), lstat/readlink on local symlinks, and in-memory lookups against t
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from typing import Any
 
 from .classification import VersionClass, classify_from_disk
@@ -77,7 +78,9 @@ def _summarize(versions: list[dict]) -> tuple[str, str]:
     return "blocked", "Needs a manual look"
 
 
-def _episode(fs: FsGuard, e: PlexItem) -> dict[str, Any]:
+def _episode(fs: FsGuard, e: PlexItem, library: str | None = None) -> dict[str, Any]:
+    if not e.library_section_title and library:
+        e = replace(e, library_section_title=library)   # last resort: the show's library
     versions = [_version(fs, m, e) for m in e.media]
     state, summary = _summarize(versions)
     return {
@@ -122,7 +125,7 @@ def check_item(plex: PlexClient, fs: FsGuard, rating_key: int) -> dict[str, Any]
     else:
         raise ValueError(f"unsupported item type {top.type!r}")
 
-    episodes = [_episode(fs, e) for e in leaves]
+    episodes = [_episode(fs, e, top.library_section_title) for e in leaves]
     return {
         "item": {"rating_key": top.rating_key, "rating_keys": [top.rating_key], "type": top.type,
                  "title": top.title, "year": top.year, "thumb": top.thumb, "art": top.art,
