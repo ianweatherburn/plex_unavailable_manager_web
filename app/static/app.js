@@ -93,6 +93,9 @@
     const h = location.hash.replace(/^#/, "") || "library";
     const [view, arg] = h.split("/");
     if (view === "item" && arg) {
+      const back = $(".hero__back");
+      back.dataset.nav = state.origin === "health" ? "health" : "library";
+      back.setAttribute("aria-label", state.origin === "health" ? "Back to Health" : "Back to Search");
       show("item");
       if (state.itemKey !== arg || !state.item) openItem(arg);
     } else if (view === "progress") {
@@ -104,6 +107,7 @@
     } else if (view === "settings") {
       show("settings"); renderSettings();
     } else {
+      state.origin = null;            // titles opened from here on came from Search
       show("library");
       if (!state.lib[state.type]) loadLibrary();
     }
@@ -664,7 +668,7 @@
     const cards = new Map();
     const steps = ["check", "unlink", "plex"].concat(labels.redownload ? ["arr"] : []);
     labels.items.forEach((it) => cards.set(it.key, { ...it, steps: Object.fromEntries(steps.map((s) => [s, { state: "wait", text: "" }])) }));
-    state.progress = { jobId, labels, cards, done: false };
+    state.progress = { jobId, labels, cards, done: false, fromHealth: state.origin === "health" };
     $("#prog-eyebrow").textContent = labels.title || "";
     $("#prog-title").textContent = `${labels.dryRun ? "Practice run" : "Removing"}: ${plural(cards.size, "missing file")}`;
     $("#prog-summary").hidden = true;
@@ -736,6 +740,12 @@
     if (s.skipped) lines.push(`${plural(s.skipped, "file")} left alone after re-checking.`);
     if (s.errors || s.aborted) { cls = "summary summary--warn"; if (s.reason) lines.push(`Stopped: ${s.reason}`); }
     if (s.arr) lines.push(s.arr);
+    if (s.health && s.health.length) {
+      health.flash = s.health;
+      s.health.forEach((h) => lines.push(h.remaining
+        ? `Health list: ${h.title} (${h.library}) still has ${plural(h.remaining, "missing file")}.`
+        : `Health list: ${h.title} (${h.library}) is fixed and off the list.`));
+    }
     box.className = cls;
     box.innerHTML = `<span class="summary__title">${esc(title)}</span>${lines.map((l) => `<span class="muted">${esc(l)}</span>`).join("")}`;
     box.hidden = false;
@@ -767,6 +777,7 @@
           state.progress.done = true;
           $("#btn-stop").hidden = true;
           $("#btn-prog-next").hidden = false;
+          $("#btn-prog-next span").textContent = state.progress.fromHealth ? "Back to the Health list" : "Find the next title";
           const back = $("#btn-prog-back");
           back.hidden = !state.progress.labels.itemKey;
           back.textContent = `Back to ${state.progress.labels.title || "item"}`;
@@ -806,6 +817,7 @@
   // Straight back to the library with an empty, focused search box, ready for the next title.
   // Done synchronously inside the tap so iOS will open the keyboard.
   $("#btn-prog-next").addEventListener("click", () => {
+    if (state.progress?.fromHealth) { state.item = null; state.itemKey = null; location.hash = "#health"; return; }
     searchBox.value = "";
     onSearch(true);
     state.item = null;
@@ -825,7 +837,7 @@
 
   // ── Health: library-wide scan (read-only) ──────────────────────────
   const HEALTH_LIBS_KEY = "pum.healthLibs";
-  const health = { libs: [], selected: null, latest: null, filter: "all", following: null };
+  const health = { libs: [], selected: null, latest: null, filter: "all", following: null, flash: null };
 
   async function loadHealth() {
     try {
@@ -958,15 +970,22 @@
     if (!L) return;
     const sm = L.summary || {};
     const lines = [];
-    lines.push(`${(sm.missing_files || 0).toLocaleString()} missing ${sm.missing_files === 1 ? "file" : "files"} · ${(sm.files || 0).toLocaleString()} files checked in ${plural(L.libraries.length, "library", "libraries")} · ${L.duration_s} s`);
+    lines.push(`${(sm.missing_files || 0).toLocaleString()} missing ${sm.missing_files === 1 ? "file" : "files"} · ${(sm.files || 0).toLocaleString()} files checked in ${plural(L.libraries.length, "library", "libraries")} · ${L.duration_s < 1 ? "under a second" : L.duration_s + " s"}`);
     if (L.cancelled) lines.push("Stopped early: these are partial results.");
     if (L.error) lines.push(L.error);
     if (sm.unverifiable) lines.push(`${plural(sm.unverifiable, "file")} couldn't be checked (outside your library folders, or the download index was unreadable) and ${sm.unverifiable === 1 ? "is" : "are"} not listed.`);
     const title = sm.titles ? `${plural(sm.titles, "title")} ${sm.titles === 1 ? "has" : "have"} missing files` : "No missing files found";
+    if (sm.resolved) lines.push(`${plural(sm.resolved, "title")} fixed since this scan.`);
     const box = $("#health-summary");
     box.className = "summary " + (sm.titles || L.error || L.cancelled ? "summary--warn" : "summary--ok");
     box.innerHTML = `<span class="summary__title">${esc(title)}</span>` + lines.map((l) => `<span class="muted">${esc(l)}</span>`).join("")
-      + `<span class="muted small">Results don't update as you fix titles; scan again to refresh.</span>`;
+      + `<span class="muted small">Titles drop off this list as you fix them here. Problems that appear later need a new scan.</span>`;
+    if (health.flash) {
+      const fixed = health.flash.filter((h) => !h.remaining);
+      if (fixed.length) toast(fixed.length === 1 ? `${fixed[0].title} is fixed and off the list.` : `${plural(fixed.length, "title")} fixed and off the list.`);
+      health.flash = null;
+      requestAnimationFrame(() => $("#health-summary").scrollIntoView({ block: "start" }));
+    }
 
     const libsInRows = [...new Set(L.rows.map((r) => r.library))];
     if (health.filter !== "all" && !libsInRows.includes(health.filter)) health.filter = "all";
@@ -1002,7 +1021,7 @@
   });
   $("#health-list").addEventListener("click", (e) => {
     const b = e.target.closest("[data-hkey]");
-    if (b) location.hash = `#item/${b.dataset.hkey}`;
+    if (b) { state.origin = "health"; location.hash = `#item/${b.dataset.hkey}`; }
   });
 
   // ── Activity ───────────────────────────────────────────────────────

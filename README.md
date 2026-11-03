@@ -28,7 +28,9 @@ missing from disk. Pick the libraries, start the scan, and it reports one row pe
 library (missing file count, affected seasons/episodes, whether a good copy remains), with a CSV
 export. It is read-only, runs on the server (you can leave the screen), and can be stopped; it
 uses the same disk + InfiniDysk check as a single title, so Plex is never asked to check files.
-Tap a row to open that title and fix it as usual. Only the latest scan is kept
+Tap a row to open that title and fix it as usual; after a real (not practice) removal the title is
+re-checked and drops off the list once nothing is missing (or its counts update if some files are
+left), so you can work down the list. Only the latest scan is kept
 (`/config/scan-latest.json`). Files that can't be verified are counted in the summary but not
 listed.
 

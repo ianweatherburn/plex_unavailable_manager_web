@@ -30,12 +30,60 @@ def _media_verdicts(fs: FsGuard, item) -> list[VersionClass]:
     return [classify_from_disk([fs.probe(p.file) for p in m.parts])[0] for m in item.media]
 
 
+class _Tally:
+    """Accumulates result rows (one per top-level title) and file statistics for one library."""
+
+    def __init__(self, fs: FsGuard, library: str, kind: str):
+        self.fs, self.library, self.kind = fs, library, kind
+        self.rows: dict[int, dict] = {}
+        self.stats = {"library": library, "type": kind, "items": 0, "files": 0, "missing": 0, "unverifiable": 0}
+
+    def record(self, item, top_key: int, top: dict, code: str | None) -> None:
+        verdicts = _media_verdicts(self.fs, item)
+        self.stats["files"] += sum(len(m.parts) for m in item.media)
+        missing = sum(v.deletable for v in verdicts)
+        self.stats["unverifiable"] += sum(
+            v in (VersionClass.UNVERIFIABLE, VersionClass.UNVERIFIED, VersionClass.MIXED) for v in verdicts)
+        if not missing:
+            return
+        self.stats["missing"] += missing
+        good_copy = any(v is VersionClass.AVAILABLE for v in verdicts)
+        row = self.rows.setdefault(top_key, {
+            "library": self.library, "type": self.kind, "rating_key": top_key, "title": top.get("title") or "",
+            "year": top.get("year"), "thumb": top.get("thumb"),
+            "missing_files": 0, "episodes": [], "with_good_copy": 0, "only_copy": 0,
+        })
+        row["missing_files"] += missing
+        row["with_good_copy" if good_copy else "only_copy"] += 1
+        if code:
+            row["episodes"].append({"code": code, "good_copy": good_copy})
+
+    def record_raw(self, raw: dict, tops: dict[int, dict]) -> None:
+        item = parse_item(raw)
+        self.stats["items"] += 1
+        if self.kind == "movie":
+            self.record(item, item.rating_key, {"title": item.title, "year": item.year, "thumb": item.thumb}, None)
+        else:
+            code = (f"S{int(item.parent_index):02d}E{int(item.index):02d}"
+                    if item.parent_index is not None and item.index is not None else item.title)
+            top_key = item.grandparent_rating_key or item.rating_key
+            self.record(item, top_key, tops.get(top_key) or {"title": item.grandparent_title}, code)
+
+    def finish(self) -> list[dict]:
+        for r in self.rows.values():
+            r["episodes"].sort(key=lambda e: e["code"])
+            r["seasons"] = sorted({int(e["code"][1:3]) for e in r["episodes"]
+                                   if e["code"][:1] == "S" and e["code"][1:3].isdigit()})
+        self.stats["titles"] = len(self.rows)
+        return sorted(self.rows.values(), key=lambda r: (-r["missing_files"], r["title"].lower()))
+
+
 def scan_section(plex: PlexClient, fs: FsGuard, section: dict, on_progress: ProgressFn,
                  cancelled: Callable[[], bool], page_size: int = PAGE_SIZE) -> dict[str, Any]:
     """Scan one library. section = {"key", "title", "type": "movie"|"show"}."""
     sid, library, kind = int(section["key"]), section["title"], section["type"]
-    rows: dict[int, dict] = {}
-    stats = {"library": library, "type": kind, "items": 0, "files": 0, "missing": 0, "unverifiable": 0}
+    tally = _Tally(fs, library, kind)
+    rows, stats = tally.rows, tally.stats
 
     tops: dict[int, dict] = {}
     if kind == "show":   # one listing for show titles/years/posters
@@ -48,41 +96,11 @@ def scan_section(plex: PlexClient, fs: FsGuard, section: dict, on_progress: Prog
             if not page or start >= total:
                 break
 
-    def record(item, top_key: int, top: dict, code: str | None):
-        verdicts = _media_verdicts(fs, item)
-        stats["files"] += sum(len(m.parts) for m in item.media)
-        missing = sum(v.deletable for v in verdicts)
-        unverifiable = sum(v in (VersionClass.UNVERIFIABLE, VersionClass.UNVERIFIED, VersionClass.MIXED)
-                           for v in verdicts)
-        stats["unverifiable"] += unverifiable
-        if not missing:
-            return
-        stats["missing"] += missing
-        good_copy = any(v is VersionClass.AVAILABLE for v in verdicts)
-        row = rows.setdefault(top_key, {
-            "library": library, "type": kind, "rating_key": top_key, "title": top.get("title") or "",
-            "year": top.get("year"), "thumb": top.get("thumb"),
-            "missing_files": 0, "episodes": [], "with_good_copy": 0, "only_copy": 0,
-        })
-        row["missing_files"] += missing
-        row["with_good_copy" if good_copy else "only_copy"] += 1
-        if code:
-            row["episodes"].append({"code": code, "good_copy": good_copy})
-
     def scan_items(raw_items):
         for raw in raw_items:
             if cancelled():
                 raise ScanCancelled()
-            item = parse_item(raw)
-            stats["items"] += 1
-            if kind == "movie":
-                record(item, item.rating_key, {"title": item.title, "year": item.year, "thumb": item.thumb}, None)
-            else:
-                code = (f"S{int(item.parent_index):02d}E{int(item.index):02d}"
-                        if item.parent_index is not None and item.index is not None else item.title)
-                top_key = item.grandparent_rating_key or item.rating_key
-                top = tops.get(top_key) or {"title": item.grandparent_title}
-                record(item, top_key, top, code)
+            tally.record_raw(raw, tops)
 
     start, total, per_show = 0, None, False
     item_type = TYPE_MOVIE if kind == "movie" else TYPE_EPISODE
@@ -108,8 +126,30 @@ def scan_section(plex: PlexClient, fs: FsGuard, section: dict, on_progress: Prog
             on_progress({"library": library, "done": i, "total": len(keys), "unit": "shows",
                          "problems": len(rows), "files": stats["files"]})
 
-    for r in rows.values():
-        r["episodes"].sort(key=lambda e: e["code"])
-        r["seasons"] = sorted({int(e["code"][1:3]) for e in r["episodes"] if e["code"][:1] == "S" and e["code"][1:3].isdigit()})
-    stats["titles"] = len(rows)
-    return {"stats": stats, "rows": sorted(rows.values(), key=lambda r: (-r["missing_files"], r["title"].lower()))}
+    return {"stats": stats, "rows": tally.finish()}
+
+
+def rescan_title(plex: PlexClient, fs: FsGuard, row: dict) -> dict | None:
+    """Re-check one title from a saved scan the same way the scan did (disk + index, no checkFiles).
+
+    Returns the refreshed row, or None when nothing is missing any more (or the title has left Plex
+    because its last file was removed). Raises on any other error so the caller keeps the old row.
+    """
+    rk, library, kind = int(row["rating_key"]), row["library"], row["type"]
+    try:
+        top = plex.item(rk, check_files=False)
+    except LookupError:
+        return None
+    except Exception as e:
+        if getattr(getattr(e, "response", None), "status_code", None) == 404:
+            return None
+        raise
+    tally = _Tally(fs, library, kind)
+    if kind == "movie":
+        tally.record(top, rk, {"title": top.title, "year": top.year, "thumb": top.thumb}, None)
+    else:
+        tops = {rk: {"title": top.title, "year": top.year, "thumb": top.thumb}}
+        for raw in plex._get(f"/library/metadata/{rk}/allLeaves").get("Metadata", []) or []:
+            tally.record_raw({**raw, "grandparentRatingKey": raw.get("grandparentRatingKey") or rk}, tops)
+    rows = tally.finish()
+    return rows[0] if rows else None

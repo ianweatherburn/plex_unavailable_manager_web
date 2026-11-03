@@ -18,6 +18,7 @@ Single worker process, single user, one operation at a time (as in the TUI).
 
 import os
 import json
+from datetime import datetime, timezone
 import time
 import uuid
 import asyncio
@@ -34,7 +35,7 @@ from core.safety.audit import AuditEntry, AuditLog
 from core.safety.executor import BatchRequest, Executor, Selection
 from core.safety.fs_guard import FsGuard, PathMapper
 from core.safety.inspector import check_item, merge_checks
-from core.safety.scanner import ScanCancelled, scan_section
+from core.safety.scanner import ScanCancelled, rescan_title, scan_section
 from core.safety.plex_guard import PlexClient
 from core.safety.target_index import (InfiniDyskDbIndex, ScandirIndex, TargetIndexError,
                                       WebDavIndex)
@@ -487,6 +488,88 @@ class JobManager:
                         data.get("finished_at", "")])
         return out.getvalue()
 
+    def _save_scan(self, result: dict) -> None:
+        path = self._scan_path()
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(result, f)
+        os.replace(path + ".tmp", path)
+
+    @staticmethod
+    def _scan_summary(result: dict) -> dict:
+        return {
+            "titles": len(result["rows"]),
+            "missing_files": sum(r["missing_files"] for r in result["rows"]),
+            "unverifiable": sum(st["unverifiable"] for st in result["stats"]),
+            "files": sum(st["files"] for st in result["stats"]),
+            "resolved": (result.get("summary") or {}).get("resolved", 0),
+        }
+
+    async def _refresh_scan(self, job: "Job", removed: list) -> List[dict]:
+        """After a live removal, re-check the affected titles that are on the saved Health list and
+        drop the ones that are now clean (or update their counts). Same read-only check as the scan.
+        Never adds rows: titles not on the list are left alone. Failures keep the old row."""
+        latest = self.latest_scan()
+        if not latest or not latest.get("rows"):
+            return []
+        tops = set()
+        for o in removed:
+            it = o.item
+            if it is not None:
+                tops.add(int(it.grandparent_rating_key or it.rating_key) if it.type == "episode" else int(it.rating_key))
+            tops.add(int(o.selection.rating_key))
+        hits = [r for r in latest["rows"] if int(r["rating_key"]) in tops]
+        if not hits:
+            return []
+
+        def _run():
+            index = self.target_index()
+            if isinstance(index, InfiniDyskDbIndex):
+                index.load()
+            guard = self.fs_guard(index)
+            out = []
+            for r in hits:
+                try:
+                    out.append((r, rescan_title(self.guarded_plex(), guard, r), None))
+                except Exception as e:
+                    out.append((r, r, str(e)))
+            return out
+
+        try:
+            checked = await asyncio.to_thread(_run)
+        except Exception as e:
+            job.log(f"[HEALTH] Could not re-check the Health list: {e}")
+            return []
+        updates, replaced = [], {}
+        for old, new, err in checked:
+            key = (old["library"], int(old["rating_key"]))
+            if err:
+                job.log(f"[HEALTH] {old['title']} ({old['library']}): re-check failed ({err}); left on the list.")
+                continue
+            replaced[key] = new
+            left = new["missing_files"] if new else 0
+            updates.append({"title": old["title"], "library": old["library"], "rating_key": old["rating_key"],
+                            "remaining": left})
+            job.log(f"[HEALTH] {old['title']} ({old['library']}): "
+                    + ("fixed, removed from the Health list." if not new else f"{left} missing file(s) left."))
+        if replaced:
+            rows = []
+            for r in latest["rows"]:
+                key = (r["library"], int(r["rating_key"]))
+                if key not in replaced:
+                    rows.append(r)
+                elif replaced[key] is not None:
+                    rows.append(replaced[key])
+            latest["rows"] = rows
+            prev = latest.get("summary") or {}
+            latest["summary"] = self._scan_summary(latest)
+            latest["summary"]["resolved"] = prev.get("resolved", 0) + sum(1 for v in replaced.values() if v is None)
+            latest["updated_at"] = datetime.now(timezone.utc).isoformat()
+            try:
+                self._save_scan(latest)
+            except OSError as e:
+                job.log(f"[WARN] Could not update the Health list: {e}")
+        return updates
+
     async def start_scan(self, payload: dict) -> dict:
         if self.is_busy():
             return {"ok": False, "error": "Another operation is already running."}
@@ -506,7 +589,6 @@ class JobManager:
         return {"ok": True, "job_id": job.id, "libraries": [s["title"] for s in sections]}
 
     async def _run_scan(self, job: "Job", sections: List[dict]) -> None:
-        from datetime import datetime, timezone
         started = datetime.now(timezone.utc)
         result = {"started_at": started.isoformat(), "libraries": [s["title"] for s in sections],
                   "rows": [], "stats": [], "cancelled": False, "error": None}
@@ -544,20 +626,12 @@ class JobManager:
             finished = datetime.now(timezone.utc)
             result["finished_at"] = finished.isoformat()
             result["duration_s"] = round((finished - started).total_seconds(), 1)
-            result["summary"] = {
-                "titles": len(result["rows"]),
-                "missing_files": sum(r["missing_files"] for r in result["rows"]),
-                "unverifiable": sum(st["unverifiable"] for st in result["stats"]),
-                "files": sum(st["files"] for st in result["stats"]),
-            }
+            result["summary"] = self._scan_summary(result)
             if result["error"]:
                 job.log(f"[ERROR] {result['error']}")
             if not result["error"] or result["rows"]:
-                path = self._scan_path()
                 try:
-                    with open(path + ".tmp", "w", encoding="utf-8") as f:
-                        json.dump(result, f)
-                    os.replace(path + ".tmp", path)
+                    self._save_scan(result)
                 except OSError as e:
                     job.log(f"[WARN] Could not save scan results: {e}")
             await job.emit("scan_result", {k: v for k, v in result.items() if k != "rows"})
@@ -612,6 +686,7 @@ class JobManager:
                 job.log(f"[WARN] Stopped: {result.abort_reason}")
 
             removed = [o for o in result.outcomes if o.status == "deleted"]
+            health_updates = await self._refresh_scan(job, removed) if removed and not dry_run else []
             arr_note = None
             # The review sheet's "Re-download with Radarr/Sonarr" switch is the only thing that decides
             # whether Radarr/Sonarr are contacted. Switch off: no lookup, no rescan, no debounce wait.
@@ -633,6 +708,7 @@ class JobManager:
                 "skipped": sum(o.status == "skipped" for o in result.outcomes),
                 "errors": sum(o.status == "error" for o in result.outcomes),
                 "arr": arr_note,
+                "health": health_updates,
                 "outcomes": [{"key": f"{o.selection.rating_key}:{o.selection.media_id}",
                               "status": o.status, "message": o.message} for o in result.outcomes],
             })

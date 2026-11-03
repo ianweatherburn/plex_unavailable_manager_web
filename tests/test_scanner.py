@@ -52,3 +52,57 @@ def test_scan_can_be_cancelled(fake_plex, plex_client, lib):
     with pytest.raises(ScanCancelled):
         scan_section(plex_client, lib.guard(), {"key": 1, "title": "Shows", "type": "show"},
                      lambda e: None, lambda: True, page_size=1)
+
+
+# ── Re-checking one title after a removal (Health list refresh) ─────────
+
+def _row(plex_client, lib, key, title, kind):
+    out = scan_section(plex_client, lib.guard(), {"key": key, "title": title, "type": kind},
+                       lambda e: None, lambda: False)
+    return out["rows"][0]
+
+
+def _drop(fake_plex, rk, mid):
+    fake_plex.items[rk]["Media"] = [m for m in fake_plex.items[rk]["Media"] if m["id"] != mid]
+
+
+def test_rescan_title_partial_fix_updates_counts(fake_plex, plex_client, lib):
+    from core.safety.scanner import rescan_title
+    _library(fake_plex, lib)
+    row = _row(plex_client, lib, 1, "Shows", "show")
+    _drop(fake_plex, 101, 12)                      # fixed S01E01 only
+    new = rescan_title(plex_client, lib.guard(), row)
+    assert new["missing_files"] == 1 and [e["code"] for e in new["episodes"]] == ["S02E05"]
+    assert new["library"] == "Shows" and new["title"] == "Lantern" and new["seasons"] == [2]
+    assert all("checkFiles" not in p for _, p in fake_plex.requests)
+
+
+def test_rescan_title_clean_show_returns_none(fake_plex, plex_client, lib):
+    from core.safety.scanner import rescan_title
+    _library(fake_plex, lib)
+    row = _row(plex_client, lib, 1, "Shows", "show")
+    _drop(fake_plex, 101, 12)
+    del fake_plex.items[102]                       # last copy removed: episode left Plex
+    assert rescan_title(plex_client, lib.guard(), row) is None
+
+
+def test_rescan_title_movie_gone_from_plex_returns_none(fake_plex, plex_client, lib):
+    from core.safety.scanner import rescan_title
+    _library(fake_plex, lib)
+    row = _row(plex_client, lib, 2, "Movies", "movie")
+    del fake_plex.items[500]
+    assert rescan_title(plex_client, lib.guard(), row) is None
+
+
+def test_rescan_title_other_errors_raise(fake_plex, plex_client, lib, monkeypatch):
+    import httpx
+    from core.safety.scanner import rescan_title
+    _library(fake_plex, lib)
+    row = _row(plex_client, lib, 2, "Movies", "movie")
+
+    def boom(*a, **k):
+        req = httpx.Request("GET", "http://plex/x")
+        raise httpx.HTTPStatusError("server error", request=req, response=httpx.Response(500, request=req))
+    monkeypatch.setattr(plex_client, "_get", boom)
+    with pytest.raises(httpx.HTTPStatusError):
+        rescan_title(plex_client, lib.guard(), row)
