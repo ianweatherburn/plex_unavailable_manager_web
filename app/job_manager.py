@@ -980,8 +980,19 @@ class JobManager:
             self.audit.record(AuditEntry(batch_id=batch_id, dry_run=False, actor="web", library=lib,
                                          item_title=getattr(obj, "title", str(key)), rating_key=int(key),
                                          arr_action=note, plex_result="arr follow-up"))
-        for k in keys:
-            job._record("step", {"key": k, "step": "arr", "state": state, "text": note})
+        # One request per title: the first removed file of each title carries the result, the others
+        # say they were covered by it (several missing versions of one movie = one Radarr request).
+        first_of: Dict[Any, str] = {}
+        for o in removed:
+            it = o.item
+            top = it.grandparent_rating_key if it.type == "episode" else it.rating_key
+            k = f"{o.selection.rating_key}:{o.selection.media_id}"
+            if top not in first_of:
+                first_of[top] = k
+                text = note
+            else:
+                text = f"Covered by the same request ({note[:1].lower() + note[1:]})"
+            job._record("step", {"key": k, "step": "arr", "state": state, "text": text})
         return note
 
     # ── Job lifecycle ─────────────────────────────────────────────────

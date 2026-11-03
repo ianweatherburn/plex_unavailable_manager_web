@@ -130,3 +130,36 @@ def test_settings_persist_and_validate(monkeypatch, tmp_path):
         m.update_settings({"redownload_default": "no"})
     (tmp_path / "settings.json").write_text("{broken")
     assert m.get_settings() == {"redownload_default": True}   # unreadable file -> defaults
+
+
+def test_two_versions_of_one_movie_one_arr_request(monkeypatch, tmp_path):
+    m, seen = _manager(monkeypatch, tmp_path, _gone)
+    tracked, searched = [], []
+
+    async def track(job, obj, lib, key, seasons, episodes):
+        tracked.append(key)
+        m.purged_items = {"radarr": [key]}
+    async def search(job):
+        searched.append(1)
+    monkeypatch.setattr(m, "_track_purged_item_for_search", track)
+    monkeypatch.setattr(m, "_search_arr", search)
+    monkeypatch.setattr(m, "pending_arr_count", lambda: 1)
+    movie = PlexItem(rating_key=500, type="movie", title="Notting Hill", grandparent_title=None,
+                     grandparent_rating_key=None, parent_index=None, index=None, library_section_id=2,
+                     library_section_title="Movies", year=1999,
+                     media=[PlexMedia(m_id, [PlexPart(m_id, f"/mnt/plex/movies/Notting Hill (1999) {{tmdb-509}}/{m_id}.mkv",
+                                                      None, False, False)]) for m_id in (1, 2)])
+    outs = [SimpleNamespace(selection=SimpleNamespace(rating_key=500, media_id=mid), item=movie) for mid in (1, 2)]
+    from app.job_manager import Job
+    holder = {}
+
+    async def run():
+        holder["job"] = Job("j", "remove")
+        return await m._arr_followup(holder["job"], "b", outs, redownload=True)
+    note = asyncio.run(run())
+    final = {e["data"]["key"]: e["data"]["text"] for e in holder["job"]._milestones
+             if e["event"] == "step" and e["data"]["state"] != "active"}
+    assert final["500:1"] == note and final["500:2"].startswith("Covered by the same request")
+
+    assert len(seen.calls) == 1 and list(seen.calls[0]) == [500]
+    assert tracked == [500] and len(searched) == 1
