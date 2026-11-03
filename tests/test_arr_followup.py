@@ -53,7 +53,7 @@ def test_movie_whose_last_file_was_removed(monkeypatch, tmp_path):
 
     note = asyncio.run(run())
     assert seen.calls == [{271657: ("Lucky Strike", 2020, "12345", "Movies")}]
-    assert note == "Rescanned in Radarr/Sonarr"
+    assert note == "Rescanned in Radarr"
 
 
 def test_episode_whose_show_is_gone_falls_back_to_title(monkeypatch, tmp_path):
@@ -67,8 +67,9 @@ def test_episode_whose_show_is_gone_falls_back_to_title(monkeypatch, tmp_path):
         from app.job_manager import Job
         return await m._arr_followup(Job("j", "remove"), "b2", [outcome], redownload=False)
 
-    asyncio.run(run())
+    note = asyncio.run(run())
     assert seen.calls == [{10: ("Copper Hollow", None, None, "Shows")}]
+    assert note == "Rescanned in Sonarr"
 
 
 def _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload):
@@ -159,7 +160,8 @@ def test_two_versions_of_one_movie_one_arr_request(monkeypatch, tmp_path):
     note = asyncio.run(run())
     final = {e["data"]["key"]: e["data"]["text"] for e in holder["job"]._milestones
              if e["event"] == "step" and e["data"]["state"] != "active"}
-    assert final["500:1"] == note and final["500:2"].startswith("Covered by the same request")
+    assert note == "Radarr searching for replacements"
+    assert final["500:1"] == note and final["500:2"] == "Covered by the same Radarr request"
 
     assert len(seen.calls) == 1 and list(seen.calls[0]) == [500]
     assert tracked == [500] and len(searched) == 1

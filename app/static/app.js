@@ -1115,6 +1115,8 @@
     const count = (r) => r.type === "movie" ? "movie" : plural(last ? r.only_copy : r.with_good_copy, "episode");
     $("#bk-list").innerHTML = show.map((r) => `<li><span>${esc(r.title)}</span><span class="muted">${esc(r.library)} · ${count(r)}</span></li>`).join("")
       + (rows.length > show.length ? `<li class="muted">and ${rows.length - show.length} more</li>` : "");
+    const arrs = [...new Set(rows.map((r) => (r.type === "movie" ? "Radarr" : "Sonarr")))].sort();
+    $("#bk-redownload-title").textContent = `Re-download with ${arrs.join(" and ")}`;
     $("#bk-redownload-row").hidden = searchMode === "off";
     $("#bk-redownload").checked = searchMode !== "off" && state.settings.redownload_default;
     const ack = $("#bk-ack");
@@ -1183,7 +1185,7 @@
       $("#bulk-togo").textContent = ev.total - ev.done ? `${ev.total - ev.done} to go` : "";
       bulkView.title = ev.phase === "working" ? `${ev.title} · ${ev.library}` : "";
       bulkView.text = ""; bulkView.since = ev.phase === "working" ? Date.now() : null;
-      $("#bulk-current").textContent = ev.phase === "arr" ? "Asking Radarr/Sonarr…"
+      $("#bulk-current").textContent = ev.phase === "arr" ? `Asking ${ev.arr_name || "Radarr/Sonarr"}…`
         : ev.phase === "working" ? bulkView.title : (ev.done >= ev.total ? "All titles done" : "");
       const bits = [`${plural(ev.removed, "file")} ${dryRun ? "would be removed" : "removed"}`];
       if (ev.skipped) bits.push(`${ev.skipped} left alone after re-checking`);

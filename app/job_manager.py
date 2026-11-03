@@ -717,12 +717,13 @@ class JobManager:
             if removed and not dry_run and redownload:
                 arr_note = await self._arr_followup(job, result.batch_id, removed, redownload)
             elif removed and not dry_run:
-                job.log("[ARR] Re-download switched off; Radarr/Sonarr not contacted.")
+                job.log(f"[ARR] Re-download switched off; {self._arr_names(removed)} not contacted.")
             elif dry_run and result.removed and redownload:
-                arr_note = "Would ask Radarr/Sonarr to rescan and search."
+                arr_note = f"Would ask {self._arr_names(result.removed)} to rescan and search."
                 for o in result.removed:
                     job._record("step", {"key": f"{o.selection.rating_key}:{o.selection.media_id}",
-                                         "step": "arr", "state": "done", "text": arr_note})
+                                         "step": "arr", "state": "done",
+                                         "text": f"Would ask {self._arr_of(o.item)} to rescan and search"})
 
             await job.emit("summary", {
                 "dry_run": dry_run,
@@ -891,10 +892,10 @@ class JobManager:
             arr_note = None
             if all_removed and not dry_run and redownload:
                 job._record("bulk_progress", {**tally, "index": tally["done"], "title": "", "library": "",
-                                              "phase": "arr"})
+                                              "phase": "arr", "arr_name": self._arr_names(all_removed)})
                 arr_note = await self._arr_followup(job, last_batch or "bulk", all_removed, redownload)
             elif all_removed and not dry_run:
-                job.log("[ARR] Re-download switched off; Radarr/Sonarr not contacted.")
+                job.log(f"[ARR] Re-download switched off; {self._arr_names(all_removed)} not contacted.")
             if stop_reason:
                 job.log(f"[WARN] Bulk fix stopped: {stop_reason}")
             await job.emit("bulk_summary", {**tally, "dry_run": dry_run, "stopped": stop_reason, "arr": arr_note})
@@ -904,6 +905,16 @@ class JobManager:
             await job.emit("bulk_summary", {**tally, "dry_run": dry_run, "stopped": str(e), "arr": None})
         finally:
             self._finish_job(job)
+
+    @staticmethod
+    def _arr_of(it) -> str:
+        """Movies are re-requested from Radarr, episodes from Sonarr."""
+        return "Sonarr" if getattr(it, "type", None) == "episode" else "Radarr"
+
+    @classmethod
+    def _arr_names(cls, outcomes) -> str:
+        names = sorted({cls._arr_of(o.item) for o in outcomes if getattr(o, "item", None) is not None})
+        return " and ".join(names) or "Radarr/Sonarr"
 
     async def _arr_target(self, job: "Job", it) -> "_ArrTarget":
         """What the v2 ARR helpers need (title, year, a file path for the TMDb id), built without
@@ -921,7 +932,7 @@ class JobManager:
             return _ArrTarget(show.title, getattr(show, "year", None), [])
         except Exception as e:
             job.log(f"[ARR] Show '{it.grandparent_title}' is no longer in Plex ({e}); "
-                    f"matching Radarr/Sonarr by title only.")
+                    f"matching Sonarr by title only.")
             return _ArrTarget(it.grandparent_title or it.title, None, [])
 
     async def _arr_followup(self, job: "Job", batch_id: str, removed: list, redownload: bool) -> str:
@@ -933,9 +944,10 @@ class JobManager:
         and audited, never raised.
         """
         keys = [f"{o.selection.rating_key}:{o.selection.media_id}" for o in removed]
-        label = "Asking Radarr/Sonarr to re-download" if redownload else "Asking Radarr/Sonarr to rescan"
-        for k in keys:
-            job._record("step", {"key": k, "step": "arr", "state": "active", "text": label})
+        verb = "re-download" if redownload else "rescan"
+        for o in removed:
+            job._record("step", {"key": f"{o.selection.rating_key}:{o.selection.media_id}", "step": "arr",
+                                 "state": "active", "text": f"Asking {self._arr_of(o.item)} to {verb}"})
 
         affected: Dict[Any, tuple] = {}
         seasons: Dict[Any, set] = {}
@@ -950,7 +962,7 @@ class JobManager:
                 if it.index is not None:
                     episodes.setdefault(top_key, set()).add((int(it.parent_index), int(it.index)))
 
-        note = "Radarr/Sonarr: nothing matched"
+        note = "{arr}: nothing matched"
         try:
             if affected:
                 debounce = self.config.arr_rescan_debounce
@@ -959,27 +971,34 @@ class JobManager:
                     await asyncio.sleep(debounce)
                 await self._refresh_arr_items(job, affected)
                 if not self._rescan_commands:
-                    note = ("Radarr/Sonarr has no matching entry, so nothing was re-downloaded. Add it there, "
+                    note = ("{arr} has no matching entry, so nothing was re-downloaded. Add it there, "
                             "or check LIBRARY_MAPPINGS and the API keys")
                 else:
-                    note = "Rescanned in Radarr/Sonarr"
+                    note = "Rescanned in {arr}"
                 if redownload and self._rescan_commands:
                     self.purged_items = {}
                     for key, (obj, lib) in affected.items():
                         await self._track_purged_item_for_search(job, obj, lib, key, seasons, episodes)
                     if self.pending_arr_count():
                         await self._search_arr(job)
-                        note = "Radarr/Sonarr searching for replacements"
+                        note = "{arr} searching for replacements"
             state = "done"
         except Exception as e:
             logger.exception("arr follow-up failed")
-            job.log(f"[ERROR] Radarr/Sonarr step failed: {e}")
-            note, state = f"Radarr/Sonarr step failed: {e}", "error"
+            job.log(f"[ERROR] {self._arr_names(removed)} step failed: {e}")
+            note, state = "{arr} step failed: " + str(e), "error"
 
+        # note is a template: "{arr}" becomes Radarr (movies) or Sonarr (shows) for each title.
+        arr_by_top: Dict[Any, str] = {}
+        for o in removed:
+            it = o.item
+            arr_by_top[it.grandparent_rating_key if it.type == "episode" else it.rating_key] = self._arr_of(it)
+        fill = lambda name: note.replace("{arr}", name)  # noqa: E731
         for key, (obj, lib) in affected.items():
             self.audit.record(AuditEntry(batch_id=batch_id, dry_run=False, actor="web", library=lib,
                                          item_title=getattr(obj, "title", str(key)), rating_key=int(key),
-                                         arr_action=note, plex_result="arr follow-up"))
+                                         arr_action=fill(arr_by_top.get(key, "Radarr/Sonarr")),
+                                         plex_result="arr follow-up"))
         # One request per title: the first removed file of each title carries the result, the others
         # say they were covered by it (several missing versions of one movie = one Radarr request).
         first_of: Dict[Any, str] = {}
@@ -987,13 +1006,14 @@ class JobManager:
             it = o.item
             top = it.grandparent_rating_key if it.type == "episode" else it.rating_key
             k = f"{o.selection.rating_key}:{o.selection.media_id}"
+            mine = fill(self._arr_of(it))
             if top not in first_of:
                 first_of[top] = k
-                text = note
+                text = mine
             else:
-                text = f"Covered by the same request ({note[:1].lower() + note[1:]})"
+                text = f"Covered by the same {self._arr_of(it)} request"
             job._record("step", {"key": k, "step": "arr", "state": state, "text": text})
-        return note
+        return fill(self._arr_names(removed))
 
     # ── Job lifecycle ─────────────────────────────────────────────────
 
