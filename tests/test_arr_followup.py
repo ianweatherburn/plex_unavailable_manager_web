@@ -69,3 +69,48 @@ def test_episode_whose_show_is_gone_falls_back_to_title(monkeypatch, tmp_path):
 
     asyncio.run(run())
     assert seen.calls == [{10: ("Copper Hollow", None, None, "Shows")}]
+
+
+def _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload):
+    import time
+    from app.job_manager import Job
+    from core.safety.executor import BatchRequest, Selection
+    from tests.conftest import media
+    monkeypatch.setenv("ARR_RESCAN_DEBOUNCE", "5")
+    m, _ = _manager(monkeypatch, tmp_path, _gone)
+    monkeypatch.setenv("ARR_RESCAN_DEBOUNCE", "5")
+    good = lib.link("S/e.good.mkv", "ok/e.mkv", alive=True)
+    bad = lib.link("S/e.bad.mkv", "gone/e.mkv", alive=False)
+    fake_plex.add_episode(7, [media(71, (good, True, True)), media(72, (bad, False, False))], show=70)
+    monkeypatch.setattr(m, "guarded_plex", lambda: plex_client)
+    monkeypatch.setattr(m, "target_index", lambda: lib.guard().index)
+    monkeypatch.setattr(m, "fs_guard", lambda index=None: lib.guard())
+    monkeypatch.setattr(m, "storage_ok", lambda index: (True, ""))
+    called = []
+
+    async def followup(*a, **k):
+        called.append(a)
+        return "arr ran"
+
+    monkeypatch.setattr(m, "_arr_followup", followup)
+    req = BatchRequest([Selection(7, 72)], confirmed=True)
+
+    async def run():
+        job = Job("j", "remove")
+        t0 = time.monotonic()
+        await m._run_remove(job, req, dry_run=False, redownload=redownload)
+        return time.monotonic() - t0
+
+    return asyncio.run(run()), called, fake_plex
+
+
+def test_switch_off_never_contacts_arr(monkeypatch, tmp_path, fake_plex, plex_client, lib):
+    took, called, plex = _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload=False)
+    assert called == []
+    assert plex.deletes == [("DELETE", "/library/metadata/7/media/72")]
+    assert took < 2
+
+
+def test_switch_on_runs_arr(monkeypatch, tmp_path, fake_plex, plex_client, lib):
+    _, called, _ = _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload=True)
+    assert len(called) == 1

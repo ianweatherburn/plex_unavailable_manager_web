@@ -277,7 +277,9 @@ Your `.env` on the server is local to the server and is never overwritten by
   file, review once, remove, then Radarr/Sonarr rescan, monitor and search.
 - **Port** defaults to 33400.
 - **Removed settings:** `SCAN_USE_LOCAL_FILECHECK`, `SCAN_FILECHECK_TIMEOUT`, `SCAN_CHECK_ZERO_BYTE`,
-  `UPDATE_LIBRARY_BEFORE_SCANNING`, `PLEX_SCAN_TIMEOUT`, `MEDIA_HOST_PATH`, `MEDIA_CONTAINER_PATH`.
+  `UPDATE_LIBRARY_BEFORE_SCANNING`, `PLEX_SCAN_TIMEOUT`, `MEDIA_HOST_PATH`, `MEDIA_CONTAINER_PATH`,
+  `REFRESH_ARR_AFTER_PURGE` (the review sheet's re-download switch now decides whether Radarr/Sonarr
+  are contacted at all; off means no rescan and no debounce wait).
 
 ## Tests
 

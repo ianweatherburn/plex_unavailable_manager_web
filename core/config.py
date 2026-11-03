@@ -410,7 +410,6 @@ class Config:
         L.append("Behaviour:")
         L.append(f"  DEFAULT_DRY_RUN                = {self._default_dry_run}")
         L.append(f"  DEFAULT_TYPE                   = {self._default_type}")
-        L.append(f"  REFRESH_ARR_AFTER_PURGE        = {self._refresh_arr_after_purge}")
         L.append(f"  SEARCH_AFTER_PURGE_MODE        = {self._search_after_purge_mode}")
         L.append(f"  SEARCH_RATE_LIMIT_SECONDS      = {self._search_rate_limit_seconds}")
         L.append(f"  ARR_RESCAN_TIMEOUT             = {self._arr_rescan_timeout}")

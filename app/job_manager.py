@@ -464,8 +464,12 @@ class JobManager:
 
             removed = [o for o in result.outcomes if o.status == "deleted"]
             arr_note = None
-            if removed and not dry_run and (self.config.refresh_arr_after_purge or redownload):
+            # The review sheet's "Re-download with Radarr/Sonarr" switch is the only thing that decides
+            # whether Radarr/Sonarr are contacted. Switch off: no lookup, no rescan, no debounce wait.
+            if removed and not dry_run and redownload:
                 arr_note = await self._arr_followup(job, result.batch_id, removed, redownload)
+            elif removed and not dry_run:
+                job.log("[ARR] Re-download switched off; Radarr/Sonarr not contacted.")
             elif dry_run and result.removed and redownload:
                 arr_note = "Would ask Radarr/Sonarr to rescan and search."
                 for o in result.removed:
