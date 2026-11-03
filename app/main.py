@@ -223,6 +223,14 @@ async def remove(request: Request, payload: dict = Body(...)):
     return JSONResponse(result, status_code=200 if result.get("ok") else 409)
 
 
+@app.get("/api/stores")
+async def stores(request: Request):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    return {"ok": True, "stores": await asyncio.to_thread(manager.stores_status)}
+
+
 @app.get("/api/settings")
 async def get_settings(request: Request):
     guard = _require_auth_json(request)

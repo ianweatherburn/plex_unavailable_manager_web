@@ -38,7 +38,8 @@ from core.safety.fs_guard import FsGuard, PathMapper
 from core.safety.inspector import check_item, merge_checks
 from core.safety.scanner import ScanCancelled, rescan_title, row_after_removal, scan_section
 from core.safety.plex_guard import PlexClient
-from core.safety.target_index import (RetiredTargets, InfiniDyskDbIndex, ScandirIndex, TargetIndexError,
+from core.safety.stores import StoreRouter
+from core.safety.target_index import (InfiniDyskDbIndex, ScandirIndex, TargetIndexError,
                                       WebDavIndex)
 from app.version import __version__
 
@@ -222,8 +223,7 @@ class JobManager:
             self.safety_error = f"Audit log unavailable at {config.audit_db}: {e}"
         try:
             FsGuard(config.library_roots, self.mapper, _NullIndex(), forbidden=config.protected_paths)
-            if config.retired_target_prefixes:
-                RetiredTargets(_NullIndex(), config.retired_target_prefixes, [config.target_mount_prefix])
+            StoreRouter.from_specs(config.target_stores)        # validates prefixes (no overlaps, not /)
         except Exception as e:
             self.safety_error = str(e)
         self._guarded: Optional[PlexClient] = None
@@ -333,21 +333,13 @@ class JobManager:
                 product=PLEX_PRODUCT, identity=identity_headers(self.config.app_name, __version__))
         return self._guarded
 
-    def target_index(self):
-        """A fresh index per operation (InfiniDysk content changes all the time)."""
-        inner = self._active_index()
-        retired = self.config.retired_target_prefixes
-        return RetiredTargets(inner, retired, [self.config.target_mount_prefix]) if retired else inner
+    def target_index(self) -> StoreRouter:
+        """Fresh router over every configured store (InfiniDysk DB, WebDAV, local folders, retired).
+        Each check / batch / scan gets its own, so store health is evaluated once per operation."""
+        return StoreRouter.from_specs(self.config.target_stores)
 
-    def _active_index(self):
-        src = self.config.target_source
-        if src == "webdav":
-            return WebDavIndex(self.config.infinidysk_webdav_url, self.config.target_mount_prefix,
-                               auth=self.config.infinidysk_webdav_auth)
-        if src == "scandir":
-            return ScandirIndex(self.config.target_mount_prefix)
-        return InfiniDyskDbIndex(self.config.infinidysk_db, self.config.target_mount_prefix,
-                                 min_expected=self.config.infinidysk_min_items)
+    def stores_status(self) -> List[dict]:
+        return self.target_index().status()
 
     def fs_guard(self, index=None) -> FsGuard:
         return FsGuard(self.config.library_roots, self.mapper, index or self.target_index(),
@@ -361,11 +353,8 @@ class JobManager:
                     next(it, None)
             except OSError as e:
                 return False, f"library folder {root} is not readable ({e.strerror or e})"
-        if isinstance(getattr(index, "inner", index), InfiniDyskDbIndex):
-            try:
-                index.ensure_trustworthy()      # schema + plausible size; no full read
-            except TargetIndexError as e:
-                return False, str(e)
+        # Store health (InfiniDysk trust, WebDAV reachable, local folder present) is checked per store by
+        # the router: an unhealthy store only blocks its own links ("Can't verify"), not the batch.
         return True, ""
 
     # ── App settings (shared by every device; stored beside the audit log) ──
@@ -415,7 +404,8 @@ class JobManager:
 
     def safety_status(self) -> dict:
         return {"ok": self.safety_error is None, "error": self.safety_error,
-                "source": self.config.target_source}
+                "source": self.config.target_source,
+                "stores": [{"name": s.name, "prefix": s.prefix, "source": s.source} for s in self.config.target_stores]}
 
     # ── Check (on request, one movie or show) ─────────────────────────
 
@@ -508,6 +498,29 @@ class JobManager:
             "files": sum(st["files"] for st in result["stats"]),
             "resolved": (result.get("summary") or {}).get("resolved", 0),
         }
+
+    MIN_LINKS_FOR_WARNING = 20
+
+    def _store_report(self, stats: List[dict]) -> Dict[str, dict]:
+        """Per store: links seen, how many look missing, and whether that share is suspicious
+        (above the store's MAX_MISSING_PCT: usually an outage or a wrong URL, not real losses)."""
+        specs = {s.name: s for s in self.config.target_stores}
+        out: Dict[str, dict] = {}
+        for st in stats:
+            for name, c in (st.get("stores") or {}).items():
+                o = out.setdefault(name, {"links": 0, "missing": 0})
+                o["links"] += c["links"]
+                o["missing"] += c["missing"]
+        for name, o in out.items():
+            sp = specs.get(name)
+            o["label"] = sp.label() if sp else name
+            o["retired"] = bool(sp and sp.retired)
+            o["source"] = sp.source if sp else None
+            o["pct"] = round(100.0 * o["missing"] / o["links"], 1) if o["links"] else 0.0
+            o["max_missing_pct"] = sp.max_missing_pct if sp else 20.0
+            o["suspect"] = (not o["retired"] and o["links"] >= self.MIN_LINKS_FOR_WARNING
+                            and o["pct"] > o["max_missing_pct"])
+        return out
 
     async def _refresh_scan(self, job: "Job", removed: list, guard: Optional[FsGuard] = None,
                             known: Optional[Dict[tuple, Optional[dict]]] = None) -> List[dict]:
@@ -607,8 +620,7 @@ class JobManager:
 
             def _run():
                 index = self.target_index()
-                if isinstance(getattr(index, "inner", index), InfiniDyskDbIndex):
-                    index.load()
+                index.load()                      # InfiniDysk read once; WebDAV/folders are prefetched
                 guard = FsGuard(self.config.library_roots, self.mapper, index,
                                 forbidden=self.config.protected_paths, cache_roots=True)
                 for sec in sections:
@@ -637,6 +649,7 @@ class JobManager:
             result["finished_at"] = finished.isoformat()
             result["duration_s"] = round((finished - started).total_seconds(), 1)
             result["summary"] = self._scan_summary(result)
+            result["stores"] = self._store_report(result["stats"])
             if result["error"]:
                 job.log(f"[ERROR] {result['error']}")
             if not result["error"] or result["rows"]:
@@ -779,6 +792,12 @@ class JobManager:
                 and (r["library"], int(r["rating_key"])) in wanted]
         if not rows:
             return {"ok": False, "error": "No matching titles to fix."}
+        suspect = {n for n, o in (latest.get("stores") or {}).items() if o.get("suspect")}
+        touched = sorted(suspect & {st for r in rows for st in (r.get("stores") or [])})
+        acked = set(payload.get("acknowledge_stores") or [])
+        if set(touched) - acked:
+            return {"ok": False, "error": "Confirm you've checked " + ", ".join(touched)
+                    + " is working: an unusually large share of its links look missing."}
         dry_run = self.config.default_dry_run if payload.get("dry_run") is None else bool(payload["dry_run"])
         redownload = bool(payload.get("redownload")) and self.config.search_after_purge_mode != "off"
         job = self.new_job("bulk")

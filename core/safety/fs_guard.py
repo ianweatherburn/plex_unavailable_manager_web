@@ -112,6 +112,36 @@ class FsGuard:
 
     # ----- inspection (read-only, no FUSE access) -----
 
+    def prefetch(self, plex_paths) -> None:
+        """Read the link targets of many files (local readlink only) and let the index fetch their
+        folders in one go. Used by the Health scan; never changes any answer."""
+        if not hasattr(self.index, "prefetch"):
+            return
+        targets = []
+        for pp in plex_paths:
+            local = self.mapper.to_local(pp)
+            if not local:
+                continue
+            try:
+                if not stat.S_ISLNK(os.lstat(local).st_mode):
+                    continue
+                t = os.readlink(local)
+            except OSError:
+                continue
+            if not posixpath.isabs(t):
+                t = posixpath.normpath(posixpath.join(posixpath.dirname(local), t))
+            targets.append(t)
+        if targets:
+            try:
+                self.index.prefetch(targets)
+            except Exception:  # noqa: BLE001 - prefetch is an optimisation only
+                pass
+
+    def store_of(self, target: str | None) -> str | None:
+        if not target or not hasattr(self.index, "store_name"):
+            return None
+        return self.index.store_name(target)
+
     def _containment_problem(self, local: str) -> str | None:
         local = posixpath.normpath(local)
         root = _within(local, self.roots)

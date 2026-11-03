@@ -10,6 +10,10 @@
 #                            link's target still exist?" with one query, instead of stat-ing every
 #                            file through the WebDAV/FUSE mount.
 #   /config    (read-write)  The append-only audit log.
+#   /media/videos (read-only) Local files some links point to (the "local" store).
+#
+# Torbox and Real-Debrid/Zurg links are checked over WebDAV directly (or treated as retired), so their
+# rclone mounts are not mounted here either.
 #
 # The rclone/WebDAV mount (/mnt/remote/nzbdav) is deliberately NOT mounted: the app never needs to
 # read through it, so it physically cannot write to InfiniDysk. If you set TARGET_SOURCE=scandir you
@@ -42,6 +46,11 @@ services:
       - type: bind
         source: ./config
         target: /config
+      # Local media on the host disk (STORE_LOCAL_SOURCE=scandir): read-only, same path as in the links.
+      - type: bind
+        source: ${LOCAL_MEDIA_DIR:-/media/videos}
+        target: /media/videos
+        read_only: true
       # Only for TARGET_SOURCE=scandir (slower; reads through the FUSE mount):
       # - type: bind
       #   source: /mnt/remote/nzbdav

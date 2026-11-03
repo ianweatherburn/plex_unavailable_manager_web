@@ -281,6 +281,24 @@ class _DirListingIndex:
         names = self._listing(posixpath.dirname(t))
         return names is not None and posixpath.basename(t) in names
 
+    def prefetch(self, targets, workers: int = 4) -> None:
+        """List the folders of many targets concurrently (Health scan). Errors are left for exists()
+        to raise when it asks again, so a failed prefetch never turns into "absent"."""
+        dirs = {posixpath.dirname(_norm(t)) for t in targets} - set(self._cache)
+        if not dirs:
+            return
+        from concurrent.futures import ThreadPoolExecutor
+
+        def one(d):
+            try:
+                return d, self._list_dir(d), None
+            except TargetIndexError as e:
+                return d, None, e
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for d, names, err in pool.map(one, sorted(dirs)):
+                if err is None:
+                    self._cache[d] = names
+
     def confirm_absent(self, target: str) -> bool:
         t = _norm(target)
         names = self._listing(posixpath.dirname(t), fresh=True)
@@ -288,16 +306,36 @@ class _DirListingIndex:
 
 
 class ScandirIndex(_DirListingIndex):
-    def __init__(self, mount_prefix: str):
+    """Lists the target's folder directly. Meant for local disk (e.g. /media/videos); through a FUSE
+    mount it is slow, and an unmounted or emptied mount would look like everything is gone, which is
+    why health() requires the root to exist and contain something."""
+
+    def __init__(self, mount_prefix: str, local_root: str | None = None):
         super().__init__()
         self.mount_prefix = _norm(mount_prefix)
+        self.local_root = _norm(local_root) if local_root else self.mount_prefix
+
+    def _local(self, directory: str) -> str:
+        d = _norm(directory)
+        if d != self.mount_prefix and not d.startswith(self.mount_prefix + "/"):
+            raise TargetIndexError(f"{directory} is outside {self.mount_prefix}")
+        return self.local_root + d[len(self.mount_prefix):]
+
+    def health(self) -> tuple[bool, str]:
+        try:
+            with os.scandir(self.local_root) as it:
+                if next(it, None) is None:
+                    return False, f"{self.local_root} is empty (not mounted into the container?)"
+        except OSError as e:
+            return False, f"{self.local_root} unreadable: {e.strerror or e}"
+        return True, ""
 
     def _list_dir(self, directory: str) -> frozenset[str] | None:
         # Health check: if the mount root itself is unreadable, never report "absent".
-        try:
-            os.listdir(self.mount_prefix)
-        except OSError as e:
-            raise TargetIndexError(f"target mount {self.mount_prefix} unreadable: {e}") from e
+        ok, why = self.health()
+        if not ok:
+            raise TargetIndexError(why)
+        directory = self._local(directory)
         try:
             with os.scandir(directory) as it:
                 return frozenset(entry.name for entry in it)
@@ -330,6 +368,18 @@ class WebDavIndex(_DirListingIndex):
         rel = "" if rel == "." else rel
         return f"{self.base_url}/{quote(rel)}/".replace("//", "/").replace(":/", "://", 1)
 
+    def health(self) -> tuple[bool, str]:
+        """The store's root must answer a listing and contain something; anything else (offline,
+        wrong credentials, wrong URL giving an empty folder) means its "absent" can't be believed."""
+        try:
+            names = self._list_dir(self.mount_prefix)
+        except TargetIndexError as e:
+            return False, str(e)
+        if not names:
+            return False, f"{self.base_url} lists nothing (wrong URL or account?)"
+        self._cache[self.mount_prefix] = names
+        return True, ""
+
     def _list_dir(self, directory: str) -> frozenset[str] | None:
         url = self._url_for(directory)
         try:
@@ -352,39 +402,3 @@ class WebDavIndex(_DirListingIndex):
                 names.add(posixpath.basename(path))
         return frozenset(names)
 
-
-class RetiredTargets:
-    """Wraps the real index. Links that point under a retired store (e.g. an old Real-Debrid mount
-    that is no longer used) are broken by definition: exists() is False and confirm_absent() is True
-    without any lookup. Everything else goes to the wrapped index unchanged.
-
-    Opt-in only (RETIRED_TARGET_PREFIXES). The fresh Plex check before each removal still has to say
-    the file is missing, so a link that somehow still plays is never touched.
-    """
-
-    def __init__(self, inner, prefixes: list[str], active_prefixes: list[str] = ()):
-        from .fs_guard import UnsafeConfiguration
-        self.inner = inner
-        self.prefixes = []
-        for p in prefixes:
-            n = _norm(p)
-            if not posixpath.isabs(n) or n == "/":
-                raise UnsafeConfiguration(f"retired target prefix {p!r} must be an absolute folder, not /")
-            for a in active_prefixes:
-                a = _norm(a)
-                if n == a or a.startswith(n + "/") or n.startswith(a + "/"):
-                    raise UnsafeConfiguration(f"retired target prefix {p} overlaps the active store {a}")
-            self.prefixes.append(n)
-
-    def retired(self, target: str) -> bool:
-        t = _norm(target)
-        return any(t == p or t.startswith(p + "/") for p in self.prefixes)
-
-    def exists(self, target: str) -> bool:
-        return False if self.retired(target) else self.inner.exists(target)
-
-    def confirm_absent(self, target: str) -> bool:
-        return True if self.retired(target) else self.inner.confirm_absent(target)
-
-    def __getattr__(self, name):          # load(), ensure_trustworthy(), loaded, ...
-        return getattr(self.inner, name)

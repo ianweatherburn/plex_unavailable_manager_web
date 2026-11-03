@@ -117,6 +117,7 @@ class Config:
         self._infinidysk_webdav_url = os.environ.get("INFINIDYSK_WEBDAV_URL", "")
         self._infinidysk_webdav_user = os.environ.get("INFINIDYSK_WEBDAV_USER", "")
         self._infinidysk_webdav_password = os.environ.get("INFINIDYSK_WEBDAV_PASSWORD", "")
+        self._store_specs = self._parse_stores()
         # Append-only audit log (SQLite). Mount /config to keep it across rebuilds.
         self._audit_db = os.environ.get("AUDIT_DB", "/config/audit.db")
 
@@ -219,6 +220,45 @@ class Config:
     def retired_target_prefixes(self) -> List[str]:
         return list(self._retired_target_prefixes)
 
+    # ── Link-target stores ────────────────────────────────────────────
+    def _parse_stores(self):
+        """TARGET_STORES=name1,name2 with STORE_<NAME>_PREFIX / _SOURCE / _URL / _USER / _PASSWORD /
+        _PATH / _DB / _MIN_ITEMS / _MAX_MISSING_PCT per store. Without TARGET_STORES the pre-3.8
+        settings (TARGET_MOUNT_PREFIX + TARGET_SOURCE, RETIRED_TARGET_PREFIXES) are used."""
+        from core.safety.stores import StoreSpec
+        names = [n.strip() for n in os.environ.get("TARGET_STORES", "").split(",") if n.strip()]
+        specs = []
+        if names:
+            for n in names:
+                key = "STORE_" + "".join(ch if ch.isalnum() else "_" for ch in n.upper()) + "_"
+                env = lambda k, d="": os.environ.get(key + k, d).strip()  # noqa: E731
+                source = env("SOURCE", "").lower()
+                try:
+                    pct = float(env("MAX_MISSING_PCT", "20") or 20)
+                except ValueError:
+                    pct = 20.0
+                specs.append(StoreSpec(
+                    name=n, prefix=env("PREFIX"), source=source, url=env("URL"), user=env("USER"),
+                    password=os.environ.get(key + "PASSWORD", ""), path=env("PATH"),
+                    db=env("DB") or (self._infinidysk_db if source == "infinidysk_db" else ""),
+                    min_items=_get_int(key + "MIN_ITEMS", self._infinidysk_min_items),
+                    max_missing_pct=pct, display=env("LABEL")))
+            return specs
+        legacy = self._target_source
+        specs.append(StoreSpec(
+            name="infinidysk", prefix=self._target_mount_prefix, source=legacy,
+            url=self._infinidysk_webdav_url if legacy == "webdav" else "",
+            user=self._infinidysk_webdav_user, password=self._infinidysk_webdav_password,
+            db=self._infinidysk_db if legacy == "infinidysk_db" else "", min_items=self._infinidysk_min_items))
+        for i, p in enumerate(self._retired_target_prefixes, 1):
+            specs.append(StoreSpec(name=f"retired{i}" if len(self._retired_target_prefixes) > 1 else "retired",
+                                   prefix=p, source="retired"))
+        return specs
+
+    @property
+    def target_stores(self):
+        return list(self._store_specs)
+
     @property
     def target_source(self) -> str:
         return self._target_source
@@ -243,11 +283,13 @@ class Config:
 
     @property
     def protected_paths(self) -> List[str]:
-        paths = [self._target_mount_prefix, *self._retired_target_prefixes]
-        if self._infinidysk_db:
-            db = self._infinidysk_db.rstrip("/")
-            paths.append(db if not db.endswith(".sqlite") else os.path.dirname(db))
-        return [p for p in paths if p]
+        paths = []
+        for s in self._store_specs:
+            paths += [s.prefix, s.path]
+            if s.db:
+                db = s.db.rstrip("/")
+                paths.append(db if not db.endswith(".sqlite") else os.path.dirname(db))
+        return list(dict.fromkeys(p for p in paths if p))
 
     @property
     def audit_db(self) -> str:
@@ -384,10 +426,13 @@ class Config:
             errors.append("PLEX_URL is not set.")
         if not self._app_password:
             errors.append("APP_PASSWORD is not set (the web UI would be unprotected).")
-        if self._target_source not in ("infinidysk_db", "webdav", "scandir"):
-            errors.append("TARGET_SOURCE must be infinidysk_db, webdav or scandir.")
-        if self._target_source == "webdav" and not self._infinidysk_webdav_url:
-            errors.append("TARGET_SOURCE=webdav needs INFINIDYSK_WEBDAV_URL.")
+        from core.safety.stores import validate_specs
+        if not os.environ.get("TARGET_STORES", "").strip():
+            if self._target_source not in ("infinidysk_db", "webdav", "scandir"):
+                errors.append("TARGET_SOURCE must be infinidysk_db, webdav or scandir.")
+            if self._target_source == "webdav" and not self._infinidysk_webdav_url:
+                errors.append("TARGET_SOURCE=webdav needs INFINIDYSK_WEBDAV_URL.")
+        errors += validate_specs(self._store_specs)
         return errors
 
     # ── Startup summary ───────────────────────────────────────────────
@@ -420,6 +465,10 @@ class Config:
         L.append(f"  PATH_MAP                       = {self._path_map or '(identity)'}")
         L.append(f"  TARGET_MOUNT_PREFIX (protected)= {self._target_mount_prefix}")
         L.append(f"  RETIRED_TARGET_PREFIXES        = {', '.join(self._retired_target_prefixes) or '(none)'}")
+        for st in self._store_specs:
+            L.append(f"  store {st.name:<12} {st.prefix} -> {st.source}"
+                     + (f" {st.url}" if st.url else "") + (f" (user {st.user}, password {'set' if st.password else 'unset'})" if st.user else "")
+                     + (f" path {st.path}" if st.path else ""))
         L.append(f"  TARGET_SOURCE                  = {self._target_source}")
         L.append(f"  INFINIDYSK_DB (read-only)      = {self._infinidysk_db}")
         L.append(f"  INFINIDYSK_WEBDAV_URL          = {self._infinidysk_webdav_url or '(unset)'}")

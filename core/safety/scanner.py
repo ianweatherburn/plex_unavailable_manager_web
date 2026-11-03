@@ -26,8 +26,13 @@ class ScanCancelled(Exception):
     pass
 
 
-def _media_verdicts(fs: FsGuard, item) -> list[VersionClass]:
-    return [classify_from_disk([fs.probe(p.file) for p in m.parts])[0] for m in item.media]
+def _media_verdicts(fs: FsGuard, item) -> list[tuple[VersionClass, list[str | None]]]:
+    """Per version: its class and the store each of its parts links into (None = not a link)."""
+    out = []
+    for m in item.media:
+        probes = [fs.probe(p.file) for p in m.parts]
+        out.append((classify_from_disk(probes)[0], [fs.store_of(p.link_target) for p in probes if p.link_target]))
+    return out
 
 
 class _Tally:
@@ -36,10 +41,22 @@ class _Tally:
     def __init__(self, fs: FsGuard, library: str, kind: str):
         self.fs, self.library, self.kind = fs, library, kind
         self.rows: dict[int, dict] = {}
-        self.stats = {"library": library, "type": kind, "items": 0, "files": 0, "missing": 0, "unverifiable": 0}
+        self.stats = {"library": library, "type": kind, "items": 0, "files": 0, "missing": 0, "unverifiable": 0,
+                      "stores": {}}
 
     def record(self, item, top_key: int, top: dict, code: str | None) -> None:
-        verdicts = _media_verdicts(self.fs, item)
+        pairs = _media_verdicts(self.fs, item)
+        verdicts = [v for v, _ in pairs]
+        missing_stores = set()
+        for v, stores in pairs:
+            for st in stores:
+                if st is None:
+                    continue
+                c = self.stats["stores"].setdefault(st, {"links": 0, "missing": 0})
+                c["links"] += 1
+                if v.deletable:
+                    c["missing"] += 1
+                    missing_stores.add(st)
         self.stats["files"] += sum(len(m.parts) for m in item.media)
         missing = sum(v.deletable for v in verdicts)
         self.stats["unverifiable"] += sum(
@@ -54,12 +71,16 @@ class _Tally:
             "missing_files": 0, "episodes": [], "with_good_copy": 0, "only_copy": 0,
         })
         row["missing_files"] += missing
+        row.setdefault("stores", [])
+        row["stores"] = sorted(set(row["stores"]) | missing_stores)
         row["with_good_copy" if good_copy else "only_copy"] += 1
         if code:
             row["episodes"].append({"code": code, "good_copy": good_copy})
 
     def record_raw(self, raw: dict, tops: dict[int, dict]) -> None:
-        item = parse_item(raw)
+        self.record_item(parse_item(raw), tops)
+
+    def record_item(self, item, tops: dict[int, dict]) -> None:
         self.stats["items"] += 1
         if self.kind == "movie":
             self.record(item, item.rating_key, {"title": item.title, "year": item.year, "thumb": item.thumb}, None)
@@ -97,10 +118,12 @@ def scan_section(plex: PlexClient, fs: FsGuard, section: dict, on_progress: Prog
                 break
 
     def scan_items(raw_items):
-        for raw in raw_items:
+        items = [parse_item(raw) for raw in raw_items]
+        fs.prefetch([p.file for it in items for m in it.media for p in m.parts])   # WebDAV folders in parallel
+        for item in items:
             if cancelled():
                 raise ScanCancelled()
-            tally.record_raw(raw, tops)
+            tally.record_item(item, tops)
 
     start, total, per_show = 0, None, False
     item_type = TYPE_MOVIE if kind == "movie" else TYPE_EPISODE
@@ -159,7 +182,7 @@ def row_after_removal(check: dict, old_row: dict, removed: set) -> dict | None:
     """The Health row for a title, worked out from the check taken just before a removal minus the
     versions that were removed (removed = {(rating_key, media_id)}). Same counting as the scan, with
     no further Plex or disk reads. Returns None when nothing missing is left."""
-    row = {k: old_row.get(k) for k in ("library", "type", "rating_key", "title", "year", "thumb")}
+    row = {k: old_row.get(k) for k in ("library", "type", "rating_key", "title", "year", "thumb", "stores")}
     row.update(missing_files=0, episodes=[], with_good_copy=0, only_copy=0)
     for season in check.get("seasons", []):
         for ep in season["episodes"]:

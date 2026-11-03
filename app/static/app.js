@@ -1005,12 +1005,22 @@
     lines.push(`${(sm.missing_files || 0).toLocaleString()} missing ${sm.missing_files === 1 ? "file" : "files"} · ${(sm.files || 0).toLocaleString()} files checked in ${plural(L.libraries.length, "library", "libraries")} · ${L.duration_s < 1 ? "under a second" : L.duration_s + " s"}`);
     if (L.cancelled) lines.push("Stopped early: these are partial results.");
     if (L.error) lines.push(L.error);
-    if (sm.unverifiable) lines.push(`${plural(sm.unverifiable, "file")} couldn't be checked (outside your library folders, or the download index was unreadable) and ${sm.unverifiable === 1 ? "is" : "are"} not listed.`);
+    if (sm.unverifiable) lines.push(`${plural(sm.unverifiable, "file")} couldn't be checked (no store configured for where ${sm.unverifiable === 1 ? "it points" : "they point"}, a store that couldn't be reached, or outside your library folders) and ${sm.unverifiable === 1 ? "is" : "are"} not listed.`);
     const title = sm.titles ? `${plural(sm.titles, "title")} ${sm.titles === 1 ? "has" : "have"} missing files` : "No missing files found";
     if (sm.resolved) lines.push(`${plural(sm.resolved, "title")} fixed since this scan.`);
+    const stores = Object.values(L.stores || {}).filter((o) => o.links);
+    if (stores.length) lines.push("Links per store: " + stores.map((o) =>
+      `${o.label}${o.retired ? " (retired)" : ""} ${o.links.toLocaleString()}${o.missing ? `, ${o.missing.toLocaleString()} missing` : ""}`).join(" · "));
+    const suspects = stores.filter((o) => o.suspect);
     const box = $("#health-summary");
     box.className = "summary " + (sm.titles || L.error || L.cancelled ? "summary--warn" : "summary--ok");
     box.innerHTML = `<span class="summary__title">${esc(title)}</span>` + lines.map((l) => `<span class="muted">${esc(l)}</span>`).join("")
+      + suspects.map((o) => {
+        const cause = o.source === "webdav" ? `${o.label} was down or its URL or login is wrong`
+          : o.source === "infinidysk_db" ? "InfiniDysk's database is out of date or not the right one"
+          : o.source === "scandir" ? `the ${o.label} folder isn't mounted properly` : `${o.label} isn't set up right`;
+        return `<span class="summary__warn">⚠️ ${esc(o.label)}: ${o.pct}% of its ${o.links.toLocaleString()} links look missing (warning above ${o.max_missing_pct}%). That often means ${esc(cause)}, not that the files are gone. Check it before fixing in bulk.</span>`;
+      }).join("")
       + `<span class="muted small">Titles drop off this list as you fix them here. Problems that appear later need a new scan.</span>`;
     if (health.flash) {
       const fixed = health.flash.filter((h) => !h.remaining);
@@ -1056,7 +1066,7 @@
         <div class="poster">${posterHtml(r.thumb, r.title, 92, 138)}</div>
         <span class="hrow__text">
           <span class="hrow__title">${mark}${esc(r.title)}</span>
-          <span class="hrow__meta"><span class="hrow__lib">${esc(r.library)}</span>${r.year ? esc(r.year) : ""}</span>
+          <span class="hrow__meta"><span class="hrow__lib">${esc(r.library)}</span>${r.year ? esc(r.year) : ""}${(r.stores || []).length ? `<span class="hrow__store">${esc(r.stores.map((n) => L.stores?.[n]?.label || n).join(", "))}</span>` : ""}</span>
           <span class="hrow__miss">${esc(miss)}</span>
           ${good ? `<span class="hrow__sub">${esc(good)}</span>` : ""}
           ${last ? `<span class="hrow__sub hrow__sub--last">${esc(last)}</span>` : ""}
@@ -1103,15 +1113,24 @@
     $("#bk-ack-row").hidden = !last;
     ack.checked = false;
     $("#bk-ack-text").textContent = `I understand ${plural(leaving, "movie or episode", "movies and episodes")} will leave Plex${state.practice ? " (practice run: nothing is removed)" : ""}.`;
+    const suspect = Object.entries(health.latest?.stores || {}).filter(([, o]) => o.suspect).map(([n]) => n);
+    bulkSuspects = [...new Set(rows.flatMap((r) => (r.stores || []).filter((n) => suspect.includes(n))))];
+    const labels = bulkSuspects.map((n) => health.latest.stores[n].label);
+    $("#bk-ack2-row").hidden = !bulkSuspects.length;
+    $("#bk-ack2").checked = false;
+    $("#bk-ack2-text").textContent = `I've checked ${labels.join(" and ")} ${labels.length === 1 ? "is" : "are"} working: an unusually large share of ${labels.length === 1 ? "its" : "their"} links look missing.`;
     const go = $("#bk-go");
-    go.disabled = last;
+    go.disabled = last || bulkSuspects.length > 0;
     go.textContent = state.practice ? `Practice run (${rows.length})` : `Fix ${plural(rows.length, "title")}`;
     go.className = "btn " + (state.practice ? "btn--primary" : "btn--danger");
     $("#bulk-dialog").showModal();
   }
   $("#btn-bulk").addEventListener("click", () => openBulk("good"));
   $("#btn-bulk-last").addEventListener("click", () => openBulk("last"));
-  $("#bk-ack").addEventListener("change", (e) => { $("#bk-go").disabled = !e.target.checked; });
+  let bulkSuspects = [];
+  const bulkAcksOk = () => ($("#bk-ack-row").hidden || $("#bk-ack").checked) && ($("#bk-ack2-row").hidden || $("#bk-ack2").checked);
+  $("#bk-ack").addEventListener("change", () => { $("#bk-go").disabled = !bulkAcksOk(); });
+  $("#bk-ack2").addEventListener("change", () => { $("#bk-go").disabled = !bulkAcksOk(); });
   $("#bk-cancel").addEventListener("click", () => $("#bulk-dialog").close());
   $("#bulk-dialog").addEventListener("click", (e) => { if (e.target.id === "bulk-dialog") $("#bulk-dialog").close(); });
   $("#bk-go").addEventListener("click", async () => {
@@ -1121,6 +1140,7 @@
       const r = await api("/api/health/fix", {
         titles: rows.map((x) => ({ library: x.library, rating_key: x.rating_key })),
         mode: bulkMode, acknowledge_last_versions: bulkMode === "last" && $("#bk-ack").checked,
+        acknowledge_stores: $("#bk-ack2").checked ? bulkSuspects : [],
         confirmed: true, dry_run: state.practice,
         redownload: !$("#bk-redownload-row").hidden && $("#bk-redownload").checked,
       });
@@ -1422,8 +1442,26 @@
       ? `Connected to ${s.plex?.name || "Plex"}${s.plex?.version ? ` (Plex ${String(s.plex.version).split("-")[0]})` : ""} at ${s.plex?.host || ""}`
       : `Offline · ${s.plex?.host || ""}${s.connection_error ? ` · ${s.connection_error}` : ""}`) : "…";
     $("#set-safety").textContent = s?.safety
-      ? (s.safety.ok ? `Active · link targets checked via ${s.safety.source === "infinidysk_db" ? "InfiniDysk database (read-only)" : s.safety.source}` : `Removal disabled: ${s.safety.error}`)
+      ? (s.safety.ok ? "Active · every link is checked against the store it points into" : `Removal disabled: ${s.safety.error}`)
       : "…";
+    if (!$("#view-settings").hidden) loadStores();
+  }
+  const SOURCE_TEXT = {
+    infinidysk_db: "InfiniDysk database (read-only)", webdav: "WebDAV listing (read-only)",
+    scandir: "folder listing", retired: "retired: every link counts as broken",
+  };
+  let storesLoadedAt = 0;
+  async function loadStores() {
+    if (Date.now() - storesLoadedAt < 15000) return;
+    storesLoadedAt = Date.now();
+    try {
+      const d = await api("/api/stores");
+      $("#set-stores").innerHTML = d.stores.map((x) => `<li class="store">
+        <span class="store__dot ${x.ok ? "store__dot--ok" : "store__dot--bad"}" aria-hidden="true"></span>
+        <span class="store__text"><strong>${esc(x.label)}</strong> <span class="muted">${esc(x.prefix)}</span>
+          <span class="muted small">${esc(SOURCE_TEXT[x.source] || x.source)}${x.url ? ` · ${esc(x.url)}` : ""}${x.ok ? "" : ` · <span class="bad">${esc(x.detail)}</span>`}</span></span></li>`).join("")
+        || `<li class="muted">No stores configured.</li>`;
+    } catch (e) { $("#set-stores").innerHTML = `<li class="muted">${esc(e.message)}</li>`; storesLoadedAt = 0; }
   }
   function applyConn(ok) {
     const pill = $("#conn-pill");

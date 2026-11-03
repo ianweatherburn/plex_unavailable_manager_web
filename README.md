@@ -322,12 +322,14 @@ links, paths outside the library roots, symlinked folders escaping into the Infi
 Plex allow-list, InfiniDysk lookups, last-version acknowledgement and dry-run having no side
 effects.
 
-### Retired stores (old Real-Debrid / Zurg links)
+### Link-target stores (InfiniDysk, Torbox, Real-Debrid, local)
 
-Links that still point into a store you no longer use can't be looked up in InfiniDysk and show as
-"Can't verify". List those mounts in `RETIRED_TARGET_PREFIXES` (comma-separated, e.g.
-`/mnt/remote/realdebrid`) and such links are treated as broken without any lookup, so they can be
-removed (and re-requested from Radarr/Sonarr) like any other missing file. Plex's own fresh file check
-must still report the file missing before anything is removed. A retired prefix that overlaps the
-active `TARGET_MOUNT_PREFIX` is refused at startup.
+Library symlinks can point into several stores. `TARGET_STORES` names them, and each gets a PREFIX and
+a SOURCE (`infinidysk_db`, `webdav`, `scandir` for local disk, or `retired` for a service that's gone);
+see `.env.example`. A link goes to the store with the longest matching prefix; a link under no store,
+or under a store that fails its health check, is "Can't verify" and never removed. Plex's own fresh
+file check must also report the file missing. A Health scan shows links per store and warns when an
+unusually large share of one store's links look missing (an outage or a wrong URL); bulk fixes then
+need an extra confirmation. Check a new store with real links from your library:
 
+    docker exec plex-unavailable-manager python -m core.safety.diag_stores
