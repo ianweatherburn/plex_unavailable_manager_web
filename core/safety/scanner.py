@@ -41,11 +41,26 @@ class _Tally:
     def __init__(self, fs: FsGuard, library: str, kind: str):
         self.fs, self.library, self.kind = fs, library, kind
         self.rows: dict[int, dict] = {}
+        # Other Plex entries of the same title (editions, duplicates: same plex:// guid) can hold the
+        # good copy. ident -> entries with a playable version; and the only-copy entries to revisit.
+        self._avail: dict[Any, set] = {}
+        self._only: list[tuple[int, Any, str | None]] = []
         self.stats = {"library": library, "type": kind, "items": 0, "files": 0, "missing": 0, "unverifiable": 0,
                       "stores": {}}
 
+    def _ident(self, item, top: dict):
+        if item.type == "episode":
+            g = item.grandparent_guid or top.get("guid")
+            if g and str(g).startswith("plex://") and item.parent_index is not None and item.index is not None:
+                return (g, int(item.parent_index), int(item.index))
+            return None
+        return item.guid if item.guid and str(item.guid).startswith("plex://") else None
+
     def record(self, item, top_key: int, top: dict, code: str | None) -> None:
         pairs = _media_verdicts(self.fs, item)
+        ident = self._ident(item, top)
+        if ident is not None and any(v is VersionClass.AVAILABLE for v, _ in pairs):
+            self._avail.setdefault(ident, set()).add(top_key)
         verdicts = [v for v, _ in pairs]
         missing_stores = set()
         for v, stores in pairs:
@@ -76,6 +91,8 @@ class _Tally:
         row["with_good_copy" if good_copy else "only_copy"] += 1
         if code:
             row["episodes"].append({"code": code, "good_copy": good_copy})
+        if not good_copy and ident is not None:
+            self._only.append((top_key, ident, code))
 
     def record_raw(self, raw: dict, tops: dict[int, dict]) -> None:
         self.record_item(parse_item(raw), tops)
@@ -91,11 +108,30 @@ class _Tally:
             self.record(item, top_key, tops.get(top_key) or {"title": item.grandparent_title}, code)
 
     def finish(self) -> list[dict]:
+        # An "only copy" whose movie/episode plays in another entry of this library isn't the last copy.
+        for top_key, ident, code in self._only:
+            if not (self._avail.get(ident, set()) - {top_key}):
+                continue
+            r = self.rows.get(top_key)
+            if r is None or r["only_copy"] <= 0:
+                continue
+            r["only_copy"] -= 1
+            r["with_good_copy"] += 1
+            r["other_entry"] = r.get("other_entry", 0) + 1
+            for e in r["episodes"]:
+                if e["code"] == code and not e["good_copy"]:
+                    e["good_copy"] = True
+                    e["other_entry"] = True
+                    break
+        self._only = []
         for r in self.rows.values():
             r["episodes"].sort(key=lambda e: e["code"])
             r["seasons"] = sorted({int(e["code"][1:3]) for e in r["episodes"]
                                    if e["code"][:1] == "S" and e["code"][1:3].isdigit()})
         self.stats["titles"] = len(self.rows)
+        return self.finish_rows()
+
+    def finish_rows(self) -> list[dict]:
         return sorted(self.rows.values(), key=lambda r: (-r["missing_files"], r["title"].lower()))
 
 
@@ -112,7 +148,8 @@ def scan_section(plex: PlexClient, fs: FsGuard, section: dict, on_progress: Prog
         while True:
             page, total = plex.section_page(sid, TYPE_SHOW, start, page_size)
             for m in page:
-                tops[int(m["ratingKey"])] = {"title": m.get("title"), "year": m.get("year"), "thumb": m.get("thumb")}
+                tops[int(m["ratingKey"])] = {"title": m.get("title"), "year": m.get("year"), "thumb": m.get("thumb"),
+                                             "guid": m.get("guid")}
             start += len(page)
             if not page or start >= total:
                 break
@@ -168,14 +205,20 @@ def rescan_title(plex: PlexClient, fs: FsGuard, row: dict) -> dict | None:
             return None
         raise
     tally = _Tally(fs, library, kind)
-    if kind == "movie":
-        tally.record(top, rk, {"title": top.title, "year": top.year, "thumb": top.thumb}, None)
-    else:
-        tops = {rk: {"title": top.title, "year": top.year, "thumb": top.thumb}}
-        for raw in plex._get(f"/library/metadata/{rk}/allLeaves").get("Metadata", []) or []:
-            tally.record_raw({**raw, "grandparentRatingKey": raw.get("grandparentRatingKey") or rk}, tops)
-    rows = tally.finish()
-    return rows[0] if rows else None
+    try:
+        sibs = [k for k in plex.same_guid(top.library_section_id, top.guid, 1 if kind == "movie" else 2) if k != rk]
+    except Exception:  # noqa: BLE001 - other entries are an aid only
+        sibs = []
+    for key in [rk, *sibs]:
+        it = top if key == rk else plex.item(key, check_files=False)
+        info = {"title": it.title, "year": it.year, "thumb": it.thumb, "guid": it.guid}
+        if kind == "movie":
+            tally.record(it, key, info, None)
+        else:
+            tops = {key: info}
+            for raw in plex._get(f"/library/metadata/{key}/allLeaves").get("Metadata", []) or []:
+                tally.record_item(parse_item({**raw, "grandparentRatingKey": raw.get("grandparentRatingKey") or key}), tops)
+    return next((r for r in tally.finish() if r["rating_key"] == rk), None)
 
 
 def row_after_removal(check: dict, old_row: dict, removed: set) -> dict | None:

@@ -27,9 +27,13 @@ class FakePlex:
         self.items[rk] = {"ratingKey": str(rk), "type": "show", "title": title, "year": 2021,
                           "thumb": f"/library/metadata/{rk}/thumb/1", "librarySectionTitle": library}
 
-    def add_movie(self, rk, media, title="Movie", library="Movies"):
+    def add_movie(self, rk, media, title="Movie", library="Movies", guid=None):
         self.items[rk] = {"ratingKey": str(rk), "type": "movie", "title": title, "year": 2020,
-                          "librarySectionTitle": library, "Media": media}
+                          "librarySectionTitle": library, "librarySectionID": self._sid(library), "Media": media,
+                          **({"guid": guid} if guid else {})}
+
+    def _sid(self, library):
+        return next((k for k, v in self.section_titles.items() if v == library), None)
 
     def add_episode(self, rk, media, show=None, season=1, index=None, library="Shows"):
         self.items[rk] = {"ratingKey": str(rk), "type": "episode", "title": f"Ep{rk}",
@@ -49,7 +53,8 @@ class FakePlex:
             q = request.url.params
             want = {"1": "movie", "2": "show", "4": "episode"}[q.get("type")]
             lib = self.section_titles[int(parts[2])]
-            items = [m for m in self.items.values() if m["type"] == want and m.get("librarySectionTitle") == lib]
+            items = [m for m in self.items.values() if m["type"] == want and m.get("librarySectionTitle") == lib
+                     and (q.get("guid") is None or m.get("guid") == q.get("guid"))]
             start, size = int(q.get("X-Plex-Container-Start", 0)), int(q.get("X-Plex-Container-Size", 50))
             page = [{k: v for k, v in m.items() if k != "librarySectionTitle"} for m in items[start:start + size]]
             if not self.listing_has_media:

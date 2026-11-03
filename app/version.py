@@ -5,4 +5,4 @@ query string on the CSS/JS includes so a new build always loads fresh assets
 (no stale cached app.js/app.css).
 """
 
-__version__ = "3.8.3"
+__version__ = "3.9.0"

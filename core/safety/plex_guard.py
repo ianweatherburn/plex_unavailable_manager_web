@@ -76,6 +76,8 @@ class PlexItem:
     year: int | None = None
     thumb: str | None = None
     art: str | None = None
+    guid: str | None = None              # Plex's match id (plex://movie/…): shared by editions/duplicates
+    grandparent_guid: str | None = None  # episodes: the show's guid
 
 
 def _with_section(meta: dict[str, Any], container: dict[str, Any]) -> dict[str, Any]:
@@ -101,7 +103,8 @@ def parse_item(meta: dict[str, Any]) -> PlexItem:
         grandparent_rating_key=int(meta["grandparentRatingKey"]) if meta.get("grandparentRatingKey") else None,
         parent_index=meta.get("parentIndex"), index=meta.get("index"),
         library_section_id=meta.get("librarySectionID"), library_section_title=meta.get("librarySectionTitle"),
-        media=media, year=meta.get("year"), thumb=meta.get("thumb"), art=meta.get("art"))
+        media=media, year=meta.get("year"), thumb=meta.get("thumb"), art=meta.get("art"),
+        guid=meta.get("guid"), grandparent_guid=meta.get("grandparentGuid"))
 
 
 class PlexClient:
@@ -162,6 +165,14 @@ class PlexClient:
         items = [_with_section(m, mc) for m in mc.get("Metadata", []) or []]
         total = mc.get("totalSize", mc.get("size", len(items)))
         return items, int(total or 0)
+
+    def same_guid(self, section_id: int, guid: str, item_type: int) -> list[int]:
+        """Rating keys of every entry in one library matched to the same Plex guid (e.g. the editions
+        Plex keeps as separate entries). Only plex:// guids are used: local/unmatched ids are unique."""
+        if not section_id or not guid or not str(guid).startswith("plex://"):
+            return []
+        mc = self._get(f"/library/sections/{int(section_id)}/all", type=int(item_type), guid=guid)
+        return [int(m["ratingKey"]) for m in mc.get("Metadata", []) or [] if m.get("guid") == guid]
 
     def search(self, section_id: int, title: str) -> list[dict[str, Any]]:
         return self._get(f"/library/sections/{int(section_id)}/all", title=title).get("Metadata", [])

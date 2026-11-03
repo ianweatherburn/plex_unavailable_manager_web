@@ -44,6 +44,10 @@ class BatchRequest:
     confirmed: bool = False                  # the user pressed Remove on the review sheet
     acknowledge_last_versions: bool = False  # required when any item loses its last file
     actor: str | None = None
+    # Entries that lose their last file but whose movie/show stays in the same library through another
+    # Plex entry (same plex:// guid, e.g. another edition): {rating_key: [sibling rating keys]}.
+    # Each claim is re-checked fresh here; only verified ones skip the acknowledgement.
+    covered_by: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -151,9 +155,12 @@ class Executor:
 
         last_version_items = {rk for rk, ids in by_item.items()
                               if rk in items and {m.media_id for m in items[rk].media} <= ids}
-        if last_version_items and not req.acknowledge_last_versions:
+        uncovered = {rk for rk in last_version_items
+                     if not self._covered(items[rk], req.covered_by.get(rk) or req.covered_by.get(str(rk)) or [],
+                                          last_version_items)}
+        if uncovered and not req.acknowledge_last_versions:
             result.aborted, result.abort_reason = True, (
-                f"{len(last_version_items)} item(s) would leave Plex; acknowledgement required")
+                f"{len(uncovered)} item(s) would leave Plex; acknowledgement required")
             return result
 
         for sel in req.selections:
@@ -169,6 +176,28 @@ class Executor:
                 result.aborted, result.abort_reason = True, outcome.message
                 break
         return result
+
+    def _covered(self, item: PlexItem, siblings, leaving: set) -> bool:
+        """True if one of `siblings` is, right now, another entry of the same movie/show in the same
+        library (same plex:// guid) that keeps a version that plays and isn't itself being emptied."""
+        if not item.guid or not str(item.guid).startswith("plex://"):
+            return False
+        for sib in siblings:
+            try:
+                sib = int(sib)
+            except (TypeError, ValueError):
+                continue
+            if sib == item.rating_key or sib in leaving:
+                continue
+            try:
+                other = self.plex.item(sib, check_files=True, timeout=self.check_timeout)
+            except Exception:  # noqa: BLE001 - can't verify: not covered
+                continue
+            if other.guid != item.guid or other.library_section_id != item.library_section_id:
+                continue
+            if any(self.evaluate(other, m)[0] is VersionClass.AVAILABLE for m in other.media):
+                return True
+        return False
 
     def _one(self, batch_id: str, actor: str | None, item: PlexItem, sel: Selection) -> ItemOutcome:
         entry = AuditEntry(batch_id=batch_id, dry_run=self.dry_run, actor=actor, item_title=describe(item),

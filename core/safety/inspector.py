@@ -180,7 +180,8 @@ def merge_checks(results: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "item": {**first,
                  "rating_keys": [r["item"]["rating_key"] for r in results],
-                 "libraries": [r["item"]["library"] for r in results],
+                 "libraries": list(dict.fromkeys(r["item"]["library"] for r in results)),
+                 "entries": len(results),
                  "art": first.get("art") or next((r["item"]["art"] for r in results if r["item"].get("art")), None),
                  "thumb": first.get("thumb") or next((r["item"]["thumb"] for r in results if r["item"].get("thumb")), None)},
         "seasons": _seasons(episodes, item_type, first["title"]),

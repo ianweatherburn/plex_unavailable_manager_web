@@ -410,6 +410,47 @@ class JobManager:
     # ── Check (on request, one movie or show) ─────────────────────────
 
     MAX_CHECK_ITEMS = 4
+    MAX_ENTRIES = 8          # requested keys plus other Plex entries of the same title (editions)
+
+    @staticmethod
+    def _with_siblings(plex: PlexClient, keys: List[int]) -> List[int]:
+        """Add the other Plex entries of the same movie/show in the same library (same plex:// guid;
+        Plex keeps {edition-…} files as separate entries), so a broken entry is judged next to the
+        edition that still plays instead of looking like the last copy."""
+        out = list(keys)
+        for rk in keys:
+            try:
+                top = plex.item(rk, check_files=False)
+                kind = {"movie": 1, "show": 2}.get(top.type)
+                sibs = plex.same_guid(top.library_section_id, top.guid, kind) if kind else []
+            except Exception as e:  # noqa: BLE001 - siblings are an aid, never required
+                logger.info("sibling lookup for %s failed: %s", rk, e)
+                continue
+            for k in sibs:
+                if k not in out and len(out) < JobManager.MAX_ENTRIES:
+                    out.append(k)
+        return out
+
+    @staticmethod
+    def _covered_map(check: dict, picked) -> Dict[int, List[int]]:
+        """For picked versions whose entry would lose every version: other entries in the same
+        library (same merged movie/episode) that keep a playable version. The executor re-verifies."""
+        chosen = {(s.rating_key, s.media_id) for s in picked}
+        out: Dict[int, List[int]] = {}
+        for season in check.get("seasons", []):
+            for ep in season["episodes"]:
+                vs = ep["versions"]
+                for rk in {int(v["rating_key"]) for v in vs}:
+                    mine = [v for v in vs if int(v["rating_key"]) == rk]
+                    if not all((rk, int(v["media_id"])) in chosen for v in mine):
+                        continue
+                    lib = mine[0].get("library")
+                    sibs = sorted({int(v["rating_key"]) for v in vs if int(v["rating_key"]) != rk
+                                   and v.get("library") == lib and v["class"] == VersionClass.AVAILABLE.value
+                                   and (int(v["rating_key"]), int(v["media_id"])) not in chosen})
+                    if sibs:
+                        out[rk] = sibs
+        return out
 
     async def check(self, rating_keys) -> dict:
         """Check one title. Several rating keys = the same title in several libraries (e.g. Shows and
@@ -425,7 +466,8 @@ class JobManager:
 
         def _run():
             guard = self.fs_guard(self.target_index())   # direct InfiniDysk lookups per file
-            return merge_checks([check_item(self.guarded_plex(), guard, k) for k in keys])
+            plex = self.guarded_plex()
+            return merge_checks([check_item(plex, guard, k) for k in self._with_siblings(plex, keys)])
 
         try:
             result = await asyncio.to_thread(_run)
@@ -521,6 +563,22 @@ class JobManager:
             o["suspect"] = (not o["retired"] and o["links"] >= self.MIN_LINKS_FOR_WARNING
                             and o["pct"] > o["max_missing_pct"])
         return out
+
+    async def _drop_scan_rows(self, keys) -> None:
+        latest = self.latest_scan()
+        if not latest:
+            return
+        keys = set(keys)
+        rows = [r for r in latest.get("rows", []) if (r["library"], int(r["rating_key"])) not in keys]
+        if len(rows) != len(latest.get("rows", [])):
+            latest["rows"] = rows
+            prev = latest.get("summary") or {}
+            latest["summary"] = self._scan_summary(latest)
+            latest["summary"]["resolved"] = prev.get("resolved", 0) + len(keys)
+            try:
+                self._save_scan(latest)
+            except OSError:
+                pass
 
     async def _refresh_scan(self, job: "Job", removed: list, guard: Optional[FsGuard] = None,
                             known: Optional[Dict[tuple, Optional[dict]]] = None) -> List[dict]:
@@ -678,10 +736,16 @@ class JobManager:
             return {"ok": False, "error": "Duplicate selection."}
 
         dry_run = self.config.default_dry_run if payload.get("dry_run") is None else bool(payload["dry_run"])
+        covered = {}
+        for k, v in (payload.get("covered_by") or {}).items():
+            try:
+                covered[int(k)] = [int(x) for x in v]
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "Malformed covered_by."}
         req = BatchRequest(selections=selections,
                            confirmed=bool(payload.get("confirmed")),
                            acknowledge_last_versions=bool(payload.get("acknowledge_last_versions")),
-                           actor="web")
+                           actor="web", covered_by=covered)
         redownload = bool(payload.get("redownload")) and self.config.search_after_purge_mode != "off"
 
         job = self.new_job("remove")
@@ -765,7 +829,8 @@ class JobManager:
                 for v in ep["versions"]:
                     if not v["deletable"]:
                         continue
-                    keeps = any(o["class"] == VersionClass.AVAILABLE.value and o["rating_key"] == v["rating_key"]
+                    keeps = any(o["class"] == VersionClass.AVAILABLE.value
+                                and (o["rating_key"] == v["rating_key"] or o.get("library") == v.get("library"))
                                 for o in ep["versions"])
                     if keeps == (mode == "good"):
                         picked.append(Selection(int(v["rating_key"]), int(v["media_id"])))
@@ -831,11 +896,14 @@ class JobManager:
                 check_box = {}
 
                 def _one(rk=int(row["rating_key"])):
-                    check = check_item(self.guarded_plex(), guard, rk)
-                    check_box["check"] = check
+                    plex = self.guarded_plex()
+                    keys = self._with_siblings(plex, [rk])
+                    check = merge_checks([check_item(plex, guard, k) for k in keys])
+                    check_box["check"], check_box["keys"] = check, keys
                     picked, left = self._bulk_selections(check, mode)
                     if not picked:
                         return None, left
+                    covered = self._covered_map(check, picked) if mode == "good" else {}
                     ex = Executor(self.guarded_plex(), guard, self.audit, dry_run=dry_run,
                                   storage_ok=lambda: self.storage_ok(index),
                                   on_event=lambda ev: job._record("bulk_step", {"state": ev.get("state"), "text": ev.get("text")}),
@@ -843,12 +911,13 @@ class JobManager:
                                   check_timeout=self.config.plex_check_timeout)
                     return ex.run(BatchRequest(selections=picked, confirmed=True,
                                                acknowledge_last_versions=(mode == "last"),
-                                               actor="web-bulk")), left
+                                               actor="web-bulk", covered_by=covered)), left
 
                 try:
                     result, left = await asyncio.to_thread(_one)
                 except LookupError:
-                    job.log(f"[BULK] {where}: no longer in Plex; skipped.")
+                    job.log(f"[BULK] {where}: no longer in Plex; taken off the Health list.")
+                    await self._drop_scan_rows([(row["library"], int(row["rating_key"]))])
                     result, left = None, 0
                 except Exception as e:
                     job.log(f"[ERROR] {where}: {e}")
@@ -876,9 +945,11 @@ class JobManager:
                     if deleted and not dry_run:
                         job._record("bulk_step", {"state": "active", "text": "Updating the Health list"})
                         gone = {(o.selection.rating_key, o.selection.media_id) for o in deleted}
-                        new_row = row_after_removal(check_box["check"], row, gone)
-                        updates = await self._refresh_scan(
-                            job, deleted, guard=guard, known={(row["library"], int(row["rating_key"])): new_row})
+                        known = {}
+                        if len(check_box.get("keys") or []) == 1:   # no sibling entries: derive the row
+                            known = {(row["library"], int(row["rating_key"])):
+                                     row_after_removal(check_box["check"], row, gone)}
+                        updates = await self._refresh_scan(job, deleted, guard=guard, known=known)
                         tally["fixed_titles"] += sum(1 for u in updates if not u["remaining"])
                     if result.aborted or any(o.status == "error" for o in result.outcomes):
                         stop_reason = result.abort_reason or f"{where}: a removal failed, stopped to be safe."

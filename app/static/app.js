@@ -318,7 +318,8 @@
       const meta = libraryMeta(key);
       renderHero({ ...r.item, seasons: meta?.seasons, library: (r.item.libraries || [r.item.library]).filter(Boolean).join(" + ") });
       const took = r.duration_ms < 1000 ? "under a second" : `${(r.duration_ms / 1000).toFixed(r.duration_ms < 10000 ? 1 : 0)} s`;
-      status.textContent = `Checked just now · ${plural(r.counts.files, "file")} in ${took}`;
+      const entries = (r.item.entries || 1) > (r.item.libraries || []).length ? r.item.entries : 0;
+      status.textContent = `Checked just now · ${plural(r.counts.files, "file")}${entries ? ` in ${entries} Plex entries (editions)` : ""} in ${took}`;
       // keep only selections that are still removable
       const valid = new Set(allVersions().filter((v) => v.ver.deletable).map((v) => v.key));
       [...state.selected].forEach((k) => { if (!valid.has(k)) state.selected.delete(k); });
@@ -358,14 +359,25 @@
   const shortLabel = (v) => multiLib() && v.library ? `${resOf(v)} (${v.library})` : resOf(v);
 
   // Per episode card: which library copies disappear entirely if the selection is removed.
+  // Per card: which Plex entries lose every file if the selection is removed, and whether the title
+  // still plays in that library through another entry (Plex keeps {edition-…} files as separate
+  // entries). Such an entry is "covered": it disappears, but the movie/episode stays.
   function cardImpact(ep) {
     const sel = ep.versions.filter((v) => state.selected.has(vkey(v)));
-    const lost = [...new Set(ep.versions.map((v) => v.rating_key))]
+    const emptied = [...new Set(ep.versions.map((v) => v.rating_key))]
       .filter((rk) => ep.versions.filter((v) => v.rating_key === rk).every((v) => state.selected.has(vkey(v))));
-    const lostLibs = [...new Set(ep.versions.filter((v) => lost.includes(v.rating_key)).map((v) => v.library))];
     const stays = ep.versions.filter((v) => !state.selected.has(vkey(v)));
+    const covered = {};
+    emptied.forEach((rk) => {
+      const lib = ep.versions.find((v) => v.rating_key === rk)?.library;
+      const sibs = [...new Set(stays.filter((v) => v.class === "available" && v.library === lib && v.rating_key !== rk)
+        .map((v) => v.rating_key))];
+      if (sibs.length) covered[rk] = sibs;
+    });
+    const lost = emptied.filter((rk) => !covered[rk]);
+    const lostLibs = [...new Set(ep.versions.filter((v) => lost.includes(v.rating_key)).map((v) => v.library))];
     const stayLibs = [...new Set(stays.filter((v) => v.class === "available").map((v) => v.library))];
-    return { sel, lost, lostLibs, stays, stayLibs };
+    return { sel, lost, lostLibs, stays, stayLibs, covered };
   }
 
   function epName(ep) {
@@ -498,8 +510,9 @@
     const tip = esc(fullInfo(v));
     if (v.deletable) {
       const sameCopyOk = ep.versions.some((x) => x !== v && x.rating_key === v.rating_key && x.class === "available");
+      const otherEntry = ep.versions.some((x) => x.rating_key !== v.rating_key && x.library === v.library && x.class === "available");
       const elsewhere = [...new Set(ep.versions.filter((x) => x.rating_key !== v.rating_key && x.class === "available").map((x) => x.library))];
-      const note = sameCopyOk ? "" : elsewhere.length ? ` · leaves ${v.library}` : " · leaves Plex";
+      const note = sameCopyOk ? "" : otherEntry ? " · another entry plays" : elsewhere.length ? ` · leaves ${v.library}` : " · leaves Plex";
       const mfile = esc(fileLine(v, ep, note.length));
       return `<label class="ver ver--missing" title="${tip}">
         <input type="checkbox" data-sel="${key}"${state.selected.has(key) ? " checked" : ""}>
@@ -547,7 +560,7 @@
     (state.item?.seasons || []).forEach((s) => s.episodes.forEach((ep) => {
       const imp = cardImpact(ep);
       if (!imp.sel.length) return;
-      const row = { ep, vers: imp.sel, stays: imp.stays, lostLibs: imp.lostLibs, stayLibs: imp.stayLibs };
+      const row = { ep, vers: imp.sel, stays: imp.stays, lostLibs: imp.lostLibs, stayLibs: imp.stayLibs, covered: imp.covered };
       (imp.lost.length ? leave : keep).push(row);
     }));
     return { keep, leave };
@@ -596,10 +609,11 @@
     mode.textContent = state.practice ? "PRACTICE" : "LIVE";
     mode.className = "tag " + (state.practice ? "tag--practice" : "tag--live");
 
-    const row = ({ ep, vers, stays, lostLibs, stayLibs }, leaving) => {
+    const row = ({ ep, vers, stays, lostLibs, stayLibs, covered }, leaving) => {
       const title = isMovie ? ep.title : `${show} · S${ep.season} E${ep.index}`;
       const sub = !leaving
-        ? `${vers.map(shortLabel).join(", ")} removed · ${stays.map(shortLabel).join(", ")} stays`
+        ? `${vers.map(shortLabel).join(", ")} removed · ${stays.filter((x) => x.class === "available").map(shortLabel).join(", ") || stays.map(shortLabel).join(", ")} stays`
+          + (Object.keys(covered || {}).length ? " (a separate Plex entry, e.g. another edition; the broken entry is removed)" : "")
         : stayLibs.length
           ? `Leaves ${lostLibs.join(", ")} (watch history there is lost) · still in ${stayLibs.join(", ")}`
           : (ep.versions.length > 1 ? "All copies missing." : "Only copy.") + " Watch history for it is lost.";
@@ -663,9 +677,12 @@
     go.disabled = true;
     const selections = [...state.selected].map((k) => { const [rk, mid] = k.split(":"); return { rating_key: Number(rk), media_id: Number(mid) }; });
     const redownload = !$("#rv-redownload-row").hidden && $("#rv-redownload").checked;
+    const coveredBy = {};
+    (state.item?.seasons || []).forEach((s) => s.episodes.forEach((ep) => Object.assign(coveredBy, cardImpact(ep).covered)));
     try {
       const r = await api("/api/remove", {
         selections, confirmed: true, acknowledge_last_versions: !$("#rv-ack-row").hidden && $("#rv-ack").checked,
+        covered_by: coveredBy,
         redownload, dry_run: state.practice,
       });
       $("#review").close();
@@ -1065,8 +1082,9 @@
       const mark = lastCopy
         ? `<span class="hrow__mark" role="img" aria-label="Last copy" title="Plex has no other copy: cleaning up removes ${r.type === "movie" ? "this movie" : "these episodes"} from the library">☠️</span>`
         : `<span class="hrow__mark" role="img" aria-label="Good copy remains" title="A good copy remains: cleaning up keeps it in the library">⚠️</span>`;
-      const good = r.type === "movie" ? (r.with_good_copy ? "A good copy remains" : "")
-        : (r.with_good_copy ? `${plural(r.with_good_copy, "episode")} with a good copy` : "");
+      const viaOther = r.other_entry ? " (in another Plex entry, e.g. an edition)" : "";
+      const good = r.type === "movie" ? (r.with_good_copy ? `A good copy remains${viaOther}` : "")
+        : (r.with_good_copy ? `${plural(r.with_good_copy, "episode")} with a good copy${viaOther}` : "");
       const last = !lastCopy ? ""
         : r.type === "movie" ? "Last copy · cleaning up removes this movie from the library"
         : `${plural(r.only_copy, "episode")} with no other copy · cleaning up removes ${r.only_copy === 1 ? "it" : "them"} from the library`;
