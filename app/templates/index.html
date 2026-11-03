@@ -195,8 +195,17 @@
     <section id="view-activity" class="view view--narrow" hidden aria-labelledby="act-title">
       <header class="view-head">
         <h1 id="act-title" class="h1">Activity</h1>
-        <button type="button" class="btn btn--quiet btn--sm" id="btn-export">Export CSV</button>
+        <div class="view-head__actions">
+          <button type="button" class="icon-btn icon-btn--sm" id="btn-act-refresh" aria-label="Refresh activity" title="Refresh">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v5h-5"/></svg>
+          </button>
+          <button type="button" class="btn btn--quiet btn--sm" id="btn-export">Export CSV</button>
+        </div>
       </header>
+      <div class="ptr" id="act-ptr" aria-hidden="true">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v5h-5"/></svg>
+        <span id="act-ptr-text">Pull to refresh</span>
+      </div>
       <div class="chips" id="act-filters">
         <button type="button" class="chip is-on" data-filter="all">All</button>
         <button type="button" class="chip" data-filter="removed">Removals</button>

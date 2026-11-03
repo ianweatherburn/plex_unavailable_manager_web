@@ -1226,13 +1226,65 @@
   // ── Activity ───────────────────────────────────────────────────────
   let activityEntries = [];
   let activityFilter = "all";
-  async function loadActivity() {
-    $("#activity-list").innerHTML = `<div class="empty">Loading…</div>`;
-    try {
-      activityEntries = (await api("/api/activity")).entries;
-      renderActivity();
-    } catch (e) { $("#activity-list").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+  // quiet: keep what's on screen while fetching (refresh button / pull to refresh / returning to the app)
+  let activityLoading = null;
+  async function loadActivity(quiet = false) {
+    if (activityLoading) return activityLoading;
+    if (!quiet || !activityEntries.length) $("#activity-list").innerHTML = `<div class="empty">Loading…</div>`;
+    const btn = $("#btn-act-refresh");
+    btn.disabled = true; btn.querySelector(".ico").classList.add("spin");
+    activityLoading = (async () => {
+      try {
+        activityEntries = (await api("/api/activity")).entries;
+        renderActivity();
+      } catch (e) {
+        if (quiet && activityEntries.length) toast(e.message, true);
+        else $("#activity-list").innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+      } finally {
+        btn.disabled = false; btn.querySelector(".ico").classList.remove("spin");
+        activityLoading = null;
+      }
+    })();
+    return activityLoading;
   }
+  $("#btn-act-refresh").addEventListener("click", () => loadActivity(true));
+
+  // Pull to refresh (touch). Only starts when the page is scrolled to the very top.
+  (function pullToRefresh() {
+    const ptr = $("#act-ptr"), label = $("#act-ptr-text");
+    const THRESHOLD = 70, MAX = 96;
+    let startY = null, dist = 0;
+    const active = () => !$("#view-activity").hidden && !document.querySelector("dialog[open]");
+    const reset = () => { ptr.classList.remove("is-pulling", "is-ready"); ptr.style.height = "0px"; dist = 0; startY = null; };
+    document.addEventListener("touchstart", (e) => {
+      if (!active() || window.scrollY > 0 || e.touches.length !== 1 || activityLoading) { startY = null; return; }
+      startY = e.touches[0].clientY;
+    }, { passive: true });
+    document.addEventListener("touchmove", (e) => {
+      if (startY === null) return;
+      const dy = e.touches[0].clientY - startY;
+      if (dy <= 0 || window.scrollY > 0) { if (dist) reset(); return; }
+      dist = Math.min(MAX, dy * 0.5);
+      ptr.classList.add("is-pulling");
+      ptr.classList.toggle("is-ready", dist >= THRESHOLD * 0.6);
+      ptr.style.height = `${dist}px`;
+      label.textContent = dist >= THRESHOLD * 0.6 ? "Release to refresh" : "Pull to refresh";
+    }, { passive: true });
+    document.addEventListener("touchend", async () => {
+      if (startY === null) return;
+      const go = dist >= THRESHOLD * 0.6;
+      ptr.classList.remove("is-pulling", "is-ready");
+      if (!go) { reset(); return; }
+      ptr.classList.add("is-loading");
+      ptr.style.height = "44px";
+      label.textContent = "Refreshing…";
+      startY = null; dist = 0;
+      await loadActivity(true);
+      ptr.classList.remove("is-loading");
+      reset();
+    });
+    document.addEventListener("touchcancel", reset);
+  })();
   $$("#act-filters [data-filter]").forEach((b) => b.addEventListener("click", () => {
     activityFilter = b.dataset.filter;
     $$("#act-filters [data-filter]").forEach((x) => x.classList.toggle("is-on", x === b));
@@ -1411,6 +1463,7 @@
   }
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
+    if (!$("#view-activity").hidden) loadActivity(true);   // back in the app: show what happened meanwhile
     if (state.resume && !state.stream && state.streamJobId) state.resume();
     else refreshStatus();
   });

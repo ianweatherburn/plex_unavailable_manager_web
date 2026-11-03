@@ -407,3 +407,14 @@ a:hover { color: var(--accent-hi); }
 
 .hrow__mark { margin-right: 6px; font-size: 0.95em; }
 .hrow__sub--last { color: var(--bad-text); }
+
+/* Activity: refresh button + pull to refresh */
+.view-head__actions { display: flex; align-items: center; gap: 8px; }
+.icon-btn--sm { width: 36px; height: 36px; border-radius: 18px; color: var(--text); }
+.icon-btn--sm:disabled { opacity: .6; }
+.ptr { height: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; gap: 8px;
+  color: var(--muted); font-size: 13px; transition: height .2s ease; }
+.ptr.is-pulling { transition: none; }
+.ptr .ico { transition: transform .15s ease; }
+.ptr.is-ready .ico { transform: rotate(180deg); }
+.ptr.is-loading .ico { animation: spin .9s linear infinite; }
