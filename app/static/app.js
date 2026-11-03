@@ -314,9 +314,11 @@
       // keep only selections that are still removable
       const valid = new Set(allVersions().filter((v) => v.ver.deletable).map((v) => v.key));
       [...state.selected].forEach((k) => { if (!valid.has(k)) state.selected.delete(k); });
-      if (state.season === null || !r.seasons.some((s) => s.season === state.season)) {
+      if (state.season !== "all" && (state.season === null || !r.seasons.some((s) => s.season === state.season))) {
+        // Several seasons need attention: start on All seasons; otherwise the season that does.
         const first = r.seasons.find((s) => s.attention) || r.seasons[0];
-        state.season = first ? first.season : null;
+        state.season = r.item.type === "show" && r.seasons.filter((s) => s.attention).length > 1
+          ? "all" : (first ? first.season : null);
       }
       r.seasons.forEach((s) => s.episodes.forEach((e) => { if (e.state !== "ok") state.open.add(e.key); }));
       renderItem();
@@ -369,37 +371,51 @@
     const isShow = r.item.type === "show";
     const chips = $("#season-chips");
     chips.hidden = !isShow || r.seasons.length < 2;
-    chips.innerHTML = r.seasons.map((s) => {
-      const label = `${s.title} · ${s.attention || "OK"}`;
-      const quiet = !s.attention && s.season !== state.season ? " chip--quiet" : "";
-      return `<button type="button" class="chip${s.season === state.season ? " is-on" : ""}${quiet}" data-season="${s.season}">${esc(label)}</button>`;
-    }).join("");
+    const allMode = isShow && state.season === "all";
+    const totalAttention = r.seasons.reduce((a, s) => a + s.attention, 0);
+    chips.innerHTML = (r.seasons.length > 1
+      ? `<button type="button" class="chip${allMode ? " is-on" : ""}" data-season="all">All seasons · ${totalAttention || "OK"}</button>` : "")
+      + r.seasons.map((s) => {
+        const label = `${s.title} · ${s.attention || "OK"}`;
+        const quiet = !s.attention && s.season !== state.season ? " chip--quiet" : "";
+        return `<button type="button" class="chip${s.season === state.season ? " is-on" : ""}${quiet}" data-season="${s.season}">${esc(label)}</button>`;
+      }).join("");
     $$("[data-season]", chips).forEach((b) => b.addEventListener("click", () => {
-      state.season = b.dataset.season === "null" ? null : Number(b.dataset.season);
+      const v = b.dataset.season;
+      state.season = v === "all" ? "all" : v === "null" ? null : Number(v);
       state.showFine = false;
       renderItem();
     }));
 
-    const season = r.seasons.find((s) => s.season === state.season) || r.seasons[0];
-    const eps = season ? season.episodes : [];
+    const season = allMode ? null : (r.seasons.find((s) => s.season === state.season) || r.seasons[0]);
+    const groups = allMode ? r.seasons : (season ? [season] : []);
+    const eps = groups.flatMap((g) => g.episodes);
     const attention = eps.filter((e) => e.state !== "ok");
     const fine = eps.filter((e) => e.state === "ok");
     const removable = attention.flatMap((e) => e.versions.filter((v) => v.deletable));
 
     const row = $("#attention-row");
     row.hidden = attention.length === 0;
+    const inSeasons = allMode ? groups.filter((g) => g.attention).length : 0;
     $("#attention-text").textContent = isShow
-      ? `${plural(attention.length, "episode")} ${attention.length === 1 ? "needs" : "need"} attention`
+      ? `${plural(attention.length, "episode")}${inSeasons > 1 ? ` in ${inSeasons} seasons` : ""} ${attention.length === 1 ? "needs" : "need"} attention`
       : "This movie needs attention";
     $("#btn-select-all").hidden = removable.length === 0;
 
-    let html = attention.map(epCard).join("");
+    // All seasons: one list with a heading per season (only seasons that have something to show)
+    const section = (list) => allMode
+      ? groups.map((g) => {
+        const mine = list.filter((e) => g.episodes.includes(e));
+        return mine.length ? `<h3 class="season-head">${esc(g.title)}</h3>` + mine.map(epCard).join("") : "";
+      }).join("")
+      : list.map(epCard).join("");
+    let html = section(attention);
     if (!attention.length) {
-      html += `<div class="empty">${isShow ? `Every episode in ${esc(season?.title || "this season")} plays fine.` : "This movie plays fine."}</div>`;
+      html += `<div class="empty">${isShow ? `Every episode in ${esc(allMode ? "this show" : (season?.title || "this season"))} plays fine.` : "This movie plays fine."}</div>`;
     }
     if (fine.length && isShow) {
       html += `<button type="button" class="fine-toggle" id="fine-toggle">${state.showFine ? "Hide" : "Show"} ${plural(fine.length, "episode")} that ${fine.length === 1 ? "plays" : "play"} fine</button>`;
-      if (state.showFine) html += fine.map(epCard).join("");
+      if (state.showFine) html += section(fine);
     }
     $("#episodes").innerHTML = html;
     const ft = $("#fine-toggle");
@@ -510,8 +526,9 @@
     renderItem();
   });
   $("#btn-select-all").addEventListener("click", () => {
-    const season = state.item.seasons.find((s) => s.season === state.season) || state.item.seasons[0];
-    season.episodes.forEach((ep) => ep.versions.forEach((v) => {
+    const seasons = state.season === "all" ? state.item.seasons
+      : [state.item.seasons.find((s) => s.season === state.season) || state.item.seasons[0]];
+    seasons.flatMap((s) => s.episodes).forEach((ep) => ep.versions.forEach((v) => {
       if (v.deletable) { state.selected.add(vkey(v)); state.open.add(ep.key); }
     }));
     renderItem();

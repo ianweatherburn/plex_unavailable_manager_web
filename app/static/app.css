@@ -418,3 +418,8 @@ a:hover { color: var(--accent-hi); }
 .ptr .ico { transition: transform .15s ease; }
 .ptr.is-ready .ico { transform: rotate(180deg); }
 .ptr.is-loading .ico { animation: spin .9s linear infinite; }
+
+/* All seasons view */
+.season-head { font-size: 13px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .06em;
+  margin: 18px 2px 8px; }
+.season-head:first-child { margin-top: 4px; }
