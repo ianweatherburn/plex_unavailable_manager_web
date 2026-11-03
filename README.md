@@ -8,7 +8,7 @@ symlinks into an InfiniDysk/NZBDav WebDAV mount. Works on desktop and as an iPho
 
 ## How it works
 
-1. **Browse** your Shows and Movies libraries as posters, or search. In the **All** view, a title held
+1. **Search** your Shows and Movies libraries as posters. In the **All** view, a title held
    in more than one library (e.g. Shows and Shows 4K) is one poster with `HD`/`4K` badges; opening it
    checks every copy together. Pick a single library chip to see only that library.
 2. **Open** a show or movie. Its files are checked on the spot (a few seconds): every version of
@@ -22,6 +22,15 @@ symlinks into an InfiniDysk/NZBDav WebDAV mount. Works on desktop and as an iPho
 5. **Watch** each episode go through *confirm missing → remove broken link → clear from Plex →
    re-download*. The raw log is still there under *Technical log*.
 6. **Activity** lists every run from the audit log, practice runs included, with CSV export.
+
+**Health** (its own tab) scans whole libraries for titles whose files Plex lists but which are
+missing from disk. Pick the libraries, start the scan, and it reports one row per title per
+library (missing file count, affected seasons/episodes, whether a good copy remains), with a CSV
+export. It is read-only, runs on the server (you can leave the screen), and can be stopped; it
+uses the same disk + InfiniDysk check as a single title, so Plex is never asked to check files.
+Tap a row to open that title and fix it as usual. Only the latest scan is kept
+(`/config/scan-latest.json`). Files that can't be verified are counted in the summary but not
+listed.
 
 **Practice mode** (Settings) runs the whole flow without changing anything; a banner shows while it
 is on. It starts on (`DEFAULT_DRY_RUN=true`) and is remembered per device.

@@ -80,7 +80,7 @@
   }
 
   // ── Navigation ─────────────────────────────────────────────────────
-  const VIEWS = ["library", "item", "progress", "activity", "settings"];
+  const VIEWS = ["library", "item", "progress", "health", "activity", "settings"];
   function show(view) {
     VIEWS.forEach((v) => { $(`#view-${v}`).hidden = v !== view; });
     const tab = view === "item" || view === "progress" ? "library" : view;
@@ -97,6 +97,8 @@
       if (state.itemKey !== arg || !state.item) openItem(arg);
     } else if (view === "progress") {
       if (state.progress) show("progress"); else location.hash = "#library";
+    } else if (view === "health") {
+      show("health"); loadHealth();
     } else if (view === "activity") {
       show("activity"); loadActivity();
     } else if (view === "settings") {
@@ -818,6 +820,189 @@
     if (!key) { location.hash = "#library"; return; }
     state.item = null;              // force a fresh check
     if (location.hash === `#item/${key}`) route(); else location.hash = `#item/${key}`;
+  });
+
+
+  // ── Health: library-wide scan (read-only) ──────────────────────────
+  const HEALTH_LIBS_KEY = "pum.healthLibs";
+  const health = { libs: [], selected: null, latest: null, filter: "all", following: null };
+
+  async function loadHealth() {
+    try {
+      const d = await api("/api/health");
+      health.libs = d.libraries || [];
+      health.latest = d.latest;
+      if (d.error) toast(`Can't list Plex libraries: ${d.error}`, true);
+    } catch (e) { toast(e.message, true); }
+    if (!health.selected) {
+      const saved = store.get(HEALTH_LIBS_KEY, null);
+      const titles = health.libs.map((l) => l.title);
+      health.selected = new Set((saved || titles).filter((t) => titles.includes(t)));
+      if (!health.selected.size) titles.forEach((t) => health.selected.add(t));
+    }
+    renderHealthSetup();
+    renderHealthResults();
+    const job = lastStatus?.job;
+    if (job && job.kind === "scan" && !job.done && health.following !== job.id) followScan(job.id);
+  }
+
+  function renderHealthSetup() {
+    const box = $("#health-libs");
+    box.innerHTML = health.libs.map((l) =>
+      `<button type="button" class="chip${health.selected.has(l.title) ? " is-on" : ""}" data-lib="${esc(l.title)}"
+        aria-pressed="${health.selected.has(l.title)}">${esc(l.title)}</button>`).join("")
+      || `<span class="muted small">No libraries available (check MOVIE_LIBRARIES / TV_LIBRARIES).</span>`;
+    $("#btn-scan").disabled = !health.selected.size;
+    $("#btn-scan").textContent = health.selected.size === health.libs.length
+      ? "Scan all libraries" : `Scan ${plural(health.selected.size, "library", "libraries")}`;
+  }
+  $("#health-libs").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-lib]");
+    if (!b) return;
+    const t = b.dataset.lib;
+    health.selected.has(t) ? health.selected.delete(t) : health.selected.add(t);
+    store.set(HEALTH_LIBS_KEY, [...health.selected]);
+    renderHealthSetup();
+  });
+
+  $("#btn-scan").addEventListener("click", async () => {
+    $("#btn-scan").disabled = true;
+    try {
+      const r = await api("/api/health/scan", { libraries: [...health.selected] });
+      followScan(r.job_id, r.libraries);
+    } catch (e) { toast(e.message, true); renderHealthSetup(); }
+  });
+  $("#btn-scan-stop").addEventListener("click", async () => {
+    $("#btn-scan-stop").disabled = true;
+    try { await api("/api/cancel", {}); toast("Stopping the scan. Results so far will be kept."); } catch (e) { toast(e.message, true); }
+  });
+
+  function renderBars(bars) {
+    $("#health-bars").innerHTML = Object.entries(bars).map(([lib, b]) => {
+      const pct = b.total ? Math.round((b.done / b.total) * 100) : 0;
+      const unit = b.unit === "shows" ? "shows" : "items";
+      const txt = b.total == null ? "Waiting…" : `${b.done.toLocaleString()} of ${b.total.toLocaleString()} ${unit}`;
+      return `<div class="hbar${b.total && b.done >= b.total ? " hbar--done" : ""}"><div class="hbar__top"><span>${esc(lib)}</span><span>${txt}</span></div>
+        <div class="hbar__track"><div class="hbar__fill" style="width:${pct}%"></div></div></div>`;
+    }).join("");
+  }
+
+  function followScan(jobId, libraries) {
+    health.following = jobId;
+    const bars = {};
+    (libraries || [...health.selected]).forEach((l) => { bars[l] = { done: 0, total: null }; });
+    $("#health-setup").hidden = true;
+    $("#health-progress").hidden = false;
+    $("#btn-scan-stop").disabled = false;
+    $("#health-found").textContent = "";
+    renderBars(bars);
+    let lastSeq = 0, es = null, settled = false, found = 0;
+    const finish = async () => {
+      if (settled) return;
+      settled = true;
+      if (es) es.close();
+      health.following = null;
+      $("#health-progress").hidden = true;
+      $("#health-setup").hidden = false;
+      await loadHealth();
+    };
+    const open = () => {
+      es = new EventSource(`/api/events/${encodeURIComponent(jobId)}?after=${lastSeq}`);
+      const track = (e) => { const n = parseInt(e.lastEventId, 10); if (!Number.isNaN(n)) lastSeq = n; };
+      es.addEventListener("scan_progress", (e) => {
+        track(e);
+        const ev = JSON.parse(e.data);
+        bars[ev.library] = { ...(bars[ev.library] || {}), ...ev };
+        found = Object.values(bars).reduce((a, b) => a + (b.problems || 0), 0);
+        $("#health-found").textContent = found ? `${plural(found, "title")} with missing files so far` : "";
+        renderBars(bars);
+      });
+      es.addEventListener("scan_result", (e) => {
+        track(e);
+        const r = JSON.parse(e.data);
+        if (r.error) toast(r.error, true);
+      });
+      es.addEventListener("log", track);
+      es.addEventListener("done", (e) => { track(e); finish(); });
+      es.onerror = () => {
+        if (settled) return;
+        es.close();
+        const retry = async () => {
+          if (settled) return;
+          try {
+            const st = await api("/api/status");
+            if (!st.job || st.job.id !== jobId) { finish(); return; }
+            open();
+          } catch (_) { setTimeout(retry, 3000); }
+        };
+        setTimeout(retry, 2000);
+      };
+    };
+    open();
+  }
+
+  function whenText(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    const day = dayLabel(d);
+    const t = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    return day === "TODAY" ? `today at ${t}` : day === "YESTERDAY" ? `yesterday at ${t}` : `${d.toLocaleDateString()} ${t}`;
+  }
+
+  function renderHealthResults() {
+    const L = health.latest;
+    $("#health-results").hidden = !L;
+    $("#btn-health-csv").hidden = !(L && L.rows && L.rows.length);
+    $("#health-note").textContent = (L ? `Last scan ${whenText(L.finished_at)}. ` : "")
+      + "Usually under a minute; very large libraries can take a few minutes. It keeps running if you leave this screen.";
+    if (!L) return;
+    const sm = L.summary || {};
+    const lines = [];
+    lines.push(`${(sm.missing_files || 0).toLocaleString()} missing ${sm.missing_files === 1 ? "file" : "files"} · ${(sm.files || 0).toLocaleString()} files checked in ${plural(L.libraries.length, "library", "libraries")} · ${L.duration_s} s`);
+    if (L.cancelled) lines.push("Stopped early: these are partial results.");
+    if (L.error) lines.push(L.error);
+    if (sm.unverifiable) lines.push(`${plural(sm.unverifiable, "file")} couldn't be checked (outside your library folders, or the download index was unreadable) and ${sm.unverifiable === 1 ? "is" : "are"} not listed.`);
+    const title = sm.titles ? `${plural(sm.titles, "title")} ${sm.titles === 1 ? "has" : "have"} missing files` : "No missing files found";
+    const box = $("#health-summary");
+    box.className = "summary " + (sm.titles || L.error || L.cancelled ? "summary--warn" : "summary--ok");
+    box.innerHTML = `<span class="summary__title">${esc(title)}</span>` + lines.map((l) => `<span class="muted">${esc(l)}</span>`).join("")
+      + `<span class="muted small">Results don't update as you fix titles; scan again to refresh.</span>`;
+
+    const libsInRows = [...new Set(L.rows.map((r) => r.library))];
+    if (health.filter !== "all" && !libsInRows.includes(health.filter)) health.filter = "all";
+    $("#health-filter").hidden = libsInRows.length < 2;
+    $("#health-filter").innerHTML = ["all", ...libsInRows].map((l) => {
+      const n = l === "all" ? L.rows.length : L.rows.filter((r) => r.library === l).length;
+      return `<button type="button" class="chip${health.filter === l ? " is-on" : ""}" data-hfilter="${esc(l)}">${l === "all" ? "All" : esc(l)} · ${n}</button>`;
+    }).join("");
+
+    const rows = L.rows.filter((r) => health.filter === "all" || r.library === health.filter);
+    $("#health-list").innerHTML = rows.map((r) => {
+      const miss = r.type === "movie"
+        ? (r.missing_files === 1 ? "Missing file" : `${r.missing_files} missing files`)
+        : `${plural(r.missing_files, "missing file")}${r.seasons && r.seasons.length ? ` in ${r.seasons.map((n) => "S" + String(n).padStart(2, "0")).join(", ")}` : ""}`;
+      const sub = r.type === "movie"
+        ? (r.with_good_copy ? "A good copy remains" : "Only copy · leaves Plex if removed")
+        : [r.with_good_copy ? `${plural(r.with_good_copy, "episode")} with a good copy` : "",
+           r.only_copy ? `${plural(r.only_copy, "episode")} only copy` : ""].filter(Boolean).join(" · ");
+      return `<button type="button" class="hrow" data-hkey="${r.rating_key}">
+        <div class="poster">${posterHtml(r.thumb, r.title, 92, 138)}</div>
+        <span class="hrow__text">
+          <span class="hrow__title">${esc(r.title)}</span>
+          <span class="hrow__meta"><span class="hrow__lib">${esc(r.library)}</span>${r.year ? esc(r.year) : ""}</span>
+          <span class="hrow__miss">${esc(miss)}</span>
+          ${sub ? `<span class="hrow__sub">${esc(sub)}</span>` : ""}
+        </span>
+        <svg class="ico ep__chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>`;
+    }).join("");
+  }
+  $("#health-filter").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-hfilter]");
+    if (b) { health.filter = b.dataset.hfilter; renderHealthResults(); }
+  });
+  $("#health-list").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-hkey]");
+    if (b) location.hash = `#item/${b.dataset.hkey}`;
   });
 
   // ── Activity ───────────────────────────────────────────────────────

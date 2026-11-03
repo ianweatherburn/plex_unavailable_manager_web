@@ -1,0 +1,115 @@
+"""Library-wide health scan (read-only).
+
+Per library: page through Plex's listing of every movie (or every episode) with its file paths,
+then classify each file from the disk exactly as the per-title check does: lstat/readlink on the
+library symlink plus an in-memory lookup in the InfiniDysk index. Plex is never asked to check
+files and nothing is read through the WebDAV mount. Nothing is changed.
+
+Only files confirmed missing (broken link, or nothing on disk) become result rows; files that
+cannot be verified are counted separately so a configuration problem is still visible.
+"""
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from .classification import VersionClass, classify_from_disk
+from .fs_guard import FsGuard
+from .plex_guard import PlexClient, parse_item
+
+PAGE_SIZE = 2000
+TYPE_MOVIE, TYPE_SHOW, TYPE_EPISODE = 1, 2, 4
+
+ProgressFn = Callable[[dict], None]
+
+
+class ScanCancelled(Exception):
+    pass
+
+
+def _media_verdicts(fs: FsGuard, item) -> list[VersionClass]:
+    return [classify_from_disk([fs.probe(p.file) for p in m.parts])[0] for m in item.media]
+
+
+def scan_section(plex: PlexClient, fs: FsGuard, section: dict, on_progress: ProgressFn,
+                 cancelled: Callable[[], bool], page_size: int = PAGE_SIZE) -> dict[str, Any]:
+    """Scan one library. section = {"key", "title", "type": "movie"|"show"}."""
+    sid, library, kind = int(section["key"]), section["title"], section["type"]
+    rows: dict[int, dict] = {}
+    stats = {"library": library, "type": kind, "items": 0, "files": 0, "missing": 0, "unverifiable": 0}
+
+    tops: dict[int, dict] = {}
+    if kind == "show":   # one listing for show titles/years/posters
+        start = 0
+        while True:
+            page, total = plex.section_page(sid, TYPE_SHOW, start, page_size)
+            for m in page:
+                tops[int(m["ratingKey"])] = {"title": m.get("title"), "year": m.get("year"), "thumb": m.get("thumb")}
+            start += len(page)
+            if not page or start >= total:
+                break
+
+    def record(item, top_key: int, top: dict, code: str | None):
+        verdicts = _media_verdicts(fs, item)
+        stats["files"] += sum(len(m.parts) for m in item.media)
+        missing = sum(v.deletable for v in verdicts)
+        unverifiable = sum(v in (VersionClass.UNVERIFIABLE, VersionClass.UNVERIFIED, VersionClass.MIXED)
+                           for v in verdicts)
+        stats["unverifiable"] += unverifiable
+        if not missing:
+            return
+        stats["missing"] += missing
+        good_copy = any(v is VersionClass.AVAILABLE for v in verdicts)
+        row = rows.setdefault(top_key, {
+            "library": library, "type": kind, "rating_key": top_key, "title": top.get("title") or "",
+            "year": top.get("year"), "thumb": top.get("thumb"),
+            "missing_files": 0, "episodes": [], "with_good_copy": 0, "only_copy": 0,
+        })
+        row["missing_files"] += missing
+        row["with_good_copy" if good_copy else "only_copy"] += 1
+        if code:
+            row["episodes"].append({"code": code, "good_copy": good_copy})
+
+    def scan_items(raw_items):
+        for raw in raw_items:
+            if cancelled():
+                raise ScanCancelled()
+            item = parse_item(raw)
+            stats["items"] += 1
+            if kind == "movie":
+                record(item, item.rating_key, {"title": item.title, "year": item.year, "thumb": item.thumb}, None)
+            else:
+                code = (f"S{int(item.parent_index):02d}E{int(item.index):02d}"
+                        if item.parent_index is not None and item.index is not None else item.title)
+                top_key = item.grandparent_rating_key or item.rating_key
+                top = tops.get(top_key) or {"title": item.grandparent_title}
+                record(item, top_key, top, code)
+
+    start, total, per_show = 0, None, False
+    item_type = TYPE_MOVIE if kind == "movie" else TYPE_EPISODE
+    while True:
+        page, total = plex.section_page(sid, item_type, start, page_size)
+        if page and start == 0 and not any(p.get("Media") for p in page):
+            per_show = True     # this Plex omits file paths in library listings: go show by show
+            break
+        scan_items(page)
+        start += len(page)
+        on_progress({"library": library, "done": min(start, total), "total": total,
+                     "problems": len(rows), "files": stats["files"]})
+        if not page or start >= total:
+            break
+
+    if per_show:
+        keys = list(tops)
+        for i, show_key in enumerate(keys, 1):
+            if cancelled():
+                raise ScanCancelled()
+            mc_items = plex._get(f"/library/metadata/{int(show_key)}/allLeaves")
+            scan_items([{**m, "librarySectionTitle": library} for m in mc_items.get("Metadata", []) or []])
+            on_progress({"library": library, "done": i, "total": len(keys), "unit": "shows",
+                         "problems": len(rows), "files": stats["files"]})
+
+    for r in rows.values():
+        r["episodes"].sort(key=lambda e: e["code"])
+        r["seasons"] = sorted({int(e["code"][1:3]) for e in r["episodes"] if e["code"][:1] == "S" and e["code"][1:3].isdigit()})
+    stats["titles"] = len(rows)
+    return {"stats": stats, "rows": sorted(rows.values(), key=lambda r: (-r["missing_files"], r["title"].lower()))}

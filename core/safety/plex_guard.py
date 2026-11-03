@@ -150,6 +150,15 @@ class PlexClient:
         r.raise_for_status()
         return r.content, r.headers.get("content-type", "image/jpeg")
 
+    def section_page(self, section_id: int, item_type: int, start: int, size: int) -> tuple[list[dict[str, Any]], int]:
+        """One page of a library listing (1=movie, 2=show, 4=episode) with Media/Part paths, no checkFiles.
+        Returns (raw metadata dicts with the library copied down, total item count)."""
+        mc = self._get(f"/library/sections/{int(section_id)}/all", type=int(item_type), includeGuids=1,
+                       **{"X-Plex-Container-Start": int(start), "X-Plex-Container-Size": int(size)})
+        items = [_with_section(m, mc) for m in mc.get("Metadata", []) or []]
+        total = mc.get("totalSize", mc.get("size", len(items)))
+        return items, int(total or 0)
+
     def search(self, section_id: int, title: str) -> list[dict[str, Any]]:
         return self._get(f"/library/sections/{int(section_id)}/all", title=title).get("Metadata", [])
 

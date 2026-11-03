@@ -89,7 +89,7 @@ class FsGuard:
     InfiniDysk appdata). Library roots overlapping them are rejected at construction."""
 
     def __init__(self, roots: list[str], mapper: PathMapper, index: TargetIndex,
-                 forbidden: list[str] | None = None):
+                 forbidden: list[str] | None = None, cache_roots: bool = False):
         self.roots = [posixpath.normpath(r) for r in roots]
         self.forbidden = [posixpath.normpath(f) for f in (forbidden or [])]
         for r in self.roots:
@@ -98,6 +98,17 @@ class FsGuard:
                     raise UnsafeConfiguration(f"library root {r} overlaps protected tree {f}")
         self.mapper = mapper
         self.index = index
+        # Read-only scans may cache "is this library root readable?" for their duration. Removal
+        # never does: every unlink re-checks everything at the moment it happens.
+        self._cache_roots = cache_roots
+        self._root_ok: dict[str, bool] = {}
+
+    def _root_readable(self, root: str) -> bool:
+        if not self._cache_roots:
+            return _root_readable(root)
+        if root not in self._root_ok:
+            self._root_ok[root] = _root_readable(root)
+        return self._root_ok[root]
 
     # ----- inspection (read-only, no FUSE access) -----
 
@@ -123,7 +134,7 @@ class FsGuard:
         problem = self._containment_problem(local)
         if root is None or problem:
             return DiskProbe(plex_path, local, DiskState.OUTSIDE_ROOTS, detail=problem)
-        if not _root_readable(root):
+        if not self._root_readable(root):
             return DiskProbe(plex_path, local, DiskState.ROOT_UNREADABLE, detail=root)
 
         try:

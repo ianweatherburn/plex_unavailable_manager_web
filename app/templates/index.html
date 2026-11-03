@@ -21,7 +21,7 @@
   {% endif %}
 
   <nav class="topnav" aria-label="Main">
-    <a href="#library" class="topnav__brand" title="Back to Library">
+    <a href="#library" class="topnav__brand" title="Back to Search">
       <svg class="brand-mark" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
         <rect x="13" y="9" width="38" height="46" rx="5" fill="none" stroke="currentColor" stroke-width="4"/>
         <rect x="8.5" y="15" width="5" height="5.5" rx="1.5" fill="currentColor"/>
@@ -36,7 +36,8 @@
       <span class="topnav__name">{{ app_name | default('Plex Unavailable Manager') }}</span>
       <span class="topnav__ver">{{ version }}</span>
     </a>
-    <a href="#library" class="topnav__link" data-nav="library">Library</a>
+    <a href="#library" class="topnav__link" data-nav="library">Search</a>
+    <a href="#health" class="topnav__link" data-nav="health">Health</a>
     <a href="#activity" class="topnav__link" data-nav="activity">Activity</a>
     <a href="#settings" class="topnav__link" data-nav="settings">Settings</a>
     <span class="topnav__spacer"></span>
@@ -52,7 +53,7 @@
     <!-- ── Library ─────────────────────────────────────────── -->
     <section id="view-library" class="view" aria-labelledby="lib-title">
       <header class="view-head">
-        <h1 id="lib-title" class="h1">Library</h1>
+        <h1 id="lib-title" class="h1">Search</h1>
         <button type="button" class="icon-btn" id="btn-reload" aria-label="Reload library list">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 4v5h-5"/></svg>
         </button>
@@ -81,7 +82,7 @@
       <div class="hero">
         <img id="hero-art" class="hero__art" alt="" hidden />
         <div class="hero__shade"></div>
-        <button type="button" class="icon-btn icon-btn--glass hero__back" data-nav="library" aria-label="Back to library">
+        <button type="button" class="icon-btn icon-btn--glass hero__back" data-nav="library" aria-label="Back to Search">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
         </button>
         <div class="hero__id">
@@ -150,6 +151,33 @@
       </div>
     </section>
 
+    <!-- ── Health (library-wide scan) ──────────────────────── -->
+    <section id="view-health" class="view view--narrow" hidden aria-labelledby="health-title">
+      <header class="view-head">
+        <h1 id="health-title" class="h1">Health</h1>
+        <a class="btn btn--quiet btn--sm" id="btn-health-csv" href="/api/health/latest.csv" download hidden>Export CSV</a>
+      </header>
+
+      <div class="card" id="health-setup">
+        <p class="card__lede">Finds every title whose files Plex lists but which are missing from disk. Pick the libraries to scan. Nothing is changed.</p>
+        <div class="chips chips--wrap" id="health-libs" aria-label="Libraries to scan"></div>
+        <p class="muted small" id="health-note">Usually under a minute; very large libraries can take a few minutes. It keeps running if you leave this screen.</p>
+        <button type="button" class="btn btn--primary btn--block" id="btn-scan">Start scan</button>
+      </div>
+
+      <div class="card" id="health-progress" hidden>
+        <div class="health-prog__head"><strong>Scanning…</strong><span class="muted" id="health-found"></span></div>
+        <div id="health-bars" class="health-bars"></div>
+        <button type="button" class="btn btn--quiet btn--block" id="btn-scan-stop">Stop scan</button>
+      </div>
+
+      <div id="health-results" hidden>
+        <div class="summary" id="health-summary"></div>
+        <div class="chips" id="health-filter"></div>
+        <div id="health-list" class="health-list"></div>
+      </div>
+    </section>
+
     <!-- ── Activity ─────────────────────────────────────────── -->
     <section id="view-activity" class="view view--narrow" hidden aria-labelledby="act-title">
       <header class="view-head">
@@ -207,7 +235,9 @@
 
   <nav class="tabbar" aria-label="Main">
     <a href="#library" class="tabbar__link" data-nav="library">
-      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="9" rx="1.5"/><rect x="3" y="15" width="7" height="6" rx="1.5"/><rect x="14" y="15" width="7" height="6" rx="1.5"/></svg>Library</a>
+      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>Search</a>
+    <a href="#health" class="tabbar__link" data-nav="health">
+      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg>Health</a>
     <a href="#activity" class="tabbar__link" data-nav="activity">
       <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Activity</a>
     <a href="#settings" class="tabbar__link" data-nav="settings">

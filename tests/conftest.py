@@ -19,6 +19,8 @@ class FakePlex:
         self.items: dict[int, dict] = {}
         self.requests: list[tuple[str, str]] = []
         self.delete_status = 200
+        self.section_titles = {1: "Shows", 2: "Movies", 3: "Shows 4K"}
+        self.listing_has_media = True
 
     def add_show(self, rk, title="Show", library="Shows"):
         self.items[rk] = {"ratingKey": str(rk), "type": "show", "title": title, "year": 2021,
@@ -37,6 +39,17 @@ class FakePlex:
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append((request.method, request.url.path))
         parts = request.url.path.strip("/").split("/")
+        if request.method == "GET" and parts[:2] == ["library", "sections"] and len(parts) == 4 and parts[3] == "all":
+            q = request.url.params
+            want = {"1": "movie", "2": "show", "4": "episode"}[q.get("type")]
+            lib = self.section_titles[int(parts[2])]
+            items = [m for m in self.items.values() if m["type"] == want and m.get("librarySectionTitle") == lib]
+            start, size = int(q.get("X-Plex-Container-Start", 0)), int(q.get("X-Plex-Container-Size", 50))
+            page = [{k: v for k, v in m.items() if k != "librarySectionTitle"} for m in items[start:start + size]]
+            if not self.listing_has_media:
+                page = [{k: v for k, v in m.items() if k != "Media"} for m in page]
+            return httpx.Response(200, json={"MediaContainer": {"librarySectionTitle": lib, "totalSize": len(items),
+                                                                 "size": len(page), "Metadata": page}})
         if request.method == "GET" and len(parts) == 4 and parts[3] == "allLeaves":
             show = parts[2]
             eps = [m for m in self.items.values() if m.get("grandparentRatingKey") == show]

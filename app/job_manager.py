@@ -34,6 +34,7 @@ from core.safety.audit import AuditEntry, AuditLog
 from core.safety.executor import BatchRequest, Executor, Selection
 from core.safety.fs_guard import FsGuard, PathMapper
 from core.safety.inspector import check_item, merge_checks
+from core.safety.scanner import ScanCancelled, scan_section
 from core.safety.plex_guard import PlexClient
 from core.safety.target_index import (InfiniDyskDbIndex, ScandirIndex, TargetIndexError,
                                       WebDavIndex)
@@ -447,6 +448,120 @@ class JobManager:
 
     def activity(self, limit: int = 200) -> List[dict]:
         return self.audit.recent(limit) if self.audit else []
+
+    # ── Health scan (job, read-only) ──────────────────────────────────
+
+    def _scan_path(self) -> str:
+        return os.path.join(os.path.dirname(self.config.audit_db) or ".", "scan-latest.json")
+
+    def scan_libraries(self) -> List[dict]:
+        """Plex libraries the app is allowed to scan (MOVIE_LIBRARIES / TV_LIBRARIES)."""
+        allowed = set(self.config.movie_libraries) | set(self.config.tv_libraries)
+        secs = self.guarded_plex().libraries()
+        return [{"key": str(d["key"]), "title": d["title"], "type": d["type"]}
+                for d in secs if d.get("type") in ("movie", "show") and d.get("title") in allowed]
+
+    def latest_scan(self) -> Optional[dict]:
+        try:
+            with open(self._scan_path(), encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return None
+        except Exception as e:
+            logger.warning("scan-latest.json unreadable (%s)", e)
+            return None
+
+    def latest_scan_csv(self) -> str:
+        import csv, io
+        data = self.latest_scan() or {"rows": []}
+        out = io.StringIO()
+        w = csv.writer(out)
+        w.writerow(["library", "type", "title", "year", "missing_files", "episodes_affected",
+                    "seasons", "with_good_copy", "only_copy", "missing_episodes", "scanned_at"])
+        for r in data.get("rows", []):
+            w.writerow([r["library"], r["type"], r["title"], r.get("year") or "", r["missing_files"],
+                        len(r["episodes"]) if r["type"] == "show" else "",
+                        " ".join(f"S{n:02d}" for n in r.get("seasons", [])),
+                        r["with_good_copy"], r["only_copy"],
+                        " ".join(e["code"] for e in r["episodes"]),
+                        data.get("finished_at", "")])
+        return out.getvalue()
+
+    async def start_scan(self, payload: dict) -> dict:
+        if self.is_busy():
+            return {"ok": False, "error": "Another operation is already running."}
+        if self.safety_error:
+            return {"ok": False, "error": self.safety_error}
+        try:
+            available = await asyncio.to_thread(self.scan_libraries)
+        except Exception as e:
+            return {"ok": False, "error": f"Can't list Plex libraries: {e}"}
+        wanted = payload.get("libraries") or [s["title"] for s in available]
+        sections = [s for s in available if s["title"] in wanted]
+        if not sections:
+            return {"ok": False, "error": "Choose at least one library."}
+        job = self.new_job("scan")
+        self._active_job = job
+        asyncio.ensure_future(self._run_scan(job, sections))
+        return {"ok": True, "job_id": job.id, "libraries": [s["title"] for s in sections]}
+
+    async def _run_scan(self, job: "Job", sections: List[dict]) -> None:
+        from datetime import datetime, timezone
+        started = datetime.now(timezone.utc)
+        result = {"started_at": started.isoformat(), "libraries": [s["title"] for s in sections],
+                  "rows": [], "stats": [], "cancelled": False, "error": None}
+        try:
+            job.log(f"[SCAN] Health scan of {', '.join(result['libraries'])} (read-only).")
+
+            def _run():
+                index = self.target_index()
+                if isinstance(index, InfiniDyskDbIndex):
+                    index.load()
+                guard = FsGuard(self.config.library_roots, self.mapper, index,
+                                forbidden=self.config.protected_paths, cache_roots=True)
+                for sec in sections:
+                    job._record("scan_progress", {"library": sec["title"], "done": 0, "total": None,
+                                                  "problems": 0, "files": 0})
+                    out = scan_section(self.guarded_plex(), guard, sec,
+                                       on_progress=lambda ev: job._record("scan_progress", ev),
+                                       cancelled=lambda: job.cancelled)
+                    result["rows"].extend(out["rows"])
+                    result["stats"].append(out["stats"])
+                    st = out["stats"]
+                    job.log(f"[SCAN] {sec['title']}: {st['files']} files in {st['items']} items; "
+                            f"{st['missing']} missing in {st['titles']} titles; {st['unverifiable']} unverifiable.")
+
+            await asyncio.to_thread(_run)
+        except ScanCancelled:
+            result["cancelled"] = True
+            job.log("[SCAN] Stopped by user; partial results kept.")
+        except TargetIndexError as e:
+            result["error"] = f"Can't read InfiniDysk: {e}"
+        except Exception as e:
+            logger.exception("scan failed")
+            result["error"] = f"Scan failed: {e}"
+        finally:
+            finished = datetime.now(timezone.utc)
+            result["finished_at"] = finished.isoformat()
+            result["duration_s"] = round((finished - started).total_seconds(), 1)
+            result["summary"] = {
+                "titles": len(result["rows"]),
+                "missing_files": sum(r["missing_files"] for r in result["rows"]),
+                "unverifiable": sum(st["unverifiable"] for st in result["stats"]),
+                "files": sum(st["files"] for st in result["stats"]),
+            }
+            if result["error"]:
+                job.log(f"[ERROR] {result['error']}")
+            if not result["error"] or result["rows"]:
+                path = self._scan_path()
+                try:
+                    with open(path + ".tmp", "w", encoding="utf-8") as f:
+                        json.dump(result, f)
+                    os.replace(path + ".tmp", path)
+                except OSError as e:
+                    job.log(f"[WARN] Could not save scan results: {e}")
+            await job.emit("scan_result", {k: v for k, v in result.items() if k != "rows"})
+            self._finish_job(job)
 
     # ── Remove (job) ──────────────────────────────────────────────────
 

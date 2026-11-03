@@ -241,6 +241,39 @@ async def set_settings(request: Request, payload: dict = Body(...)):
         return JSONResponse({"ok": False, "error": f"Could not save settings: {e}"}, status_code=400)
 
 
+@app.get("/api/health")
+async def health(request: Request):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    try:
+        libs = await asyncio.to_thread(manager.scan_libraries)
+    except Exception as e:
+        libs, err = [], str(e)
+    else:
+        err = None
+    return {"ok": True, "libraries": libs, "error": err, "latest": manager.latest_scan()}
+
+
+@app.post("/api/health/scan")
+async def health_scan(request: Request, payload: dict = Body(...)):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    result = await manager.start_scan(payload)
+    return JSONResponse(result, status_code=200 if result.get("ok") else 409)
+
+
+@app.get("/api/health/latest.csv")
+async def health_csv(request: Request):
+    if not _authed(request):
+        return Response(status_code=401)
+    data = manager.latest_scan()
+    stamp = (data or {}).get("finished_at", "")[:10] or "none"
+    return Response(manager.latest_scan_csv(), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="plex-missing-{stamp}.csv"'})
+
+
 @app.get("/api/activity")
 async def activity(request: Request, limit: int = 200):
     guard = _require_auth_json(request)
