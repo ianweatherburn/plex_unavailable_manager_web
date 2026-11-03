@@ -43,7 +43,7 @@ _WHY = {
 }
 
 
-def _version(fs: FsGuard, m: PlexMedia) -> dict[str, Any]:
+def _version(fs: FsGuard, m: PlexMedia, item: PlexItem) -> dict[str, Any]:
     probes = [fs.probe(p.file) for p in m.parts]
     cls, reason = classify_from_disk(probes)
     detail = _DETAIL.get(cls)
@@ -51,6 +51,8 @@ def _version(fs: FsGuard, m: PlexMedia) -> dict[str, Any]:
         why = next((_WHY[p.state] for p in probes if p.state in _WHY), reason)
         detail = f"Can't verify · {why}"
     return {
+        "rating_key": item.rating_key,          # the Plex item (movie/episode) this version belongs to
+        "library": item.library_section_title,
         "media_id": m.media_id,
         "label": version_label(m),
         "class": cls.value,
@@ -61,23 +63,52 @@ def _version(fs: FsGuard, m: PlexMedia) -> dict[str, Any]:
     }
 
 
-def _episode(fs: FsGuard, e: PlexItem) -> dict[str, Any]:
-    versions = [_version(fs, m) for m in e.media]
+def _summarize(versions: list[dict]) -> tuple[str, str]:
     available = sum(v["class"] == VersionClass.AVAILABLE.value for v in versions)
     removable = sum(v["deletable"] for v in versions)
     if removable and available:
-        state, summary = "partial", f"{removable} of {len(versions)} files missing"
-    elif removable and removable == len(versions):
-        state, summary = "missing", "Only file missing" if removable == 1 else "All files missing"
-    elif available == len(versions):
-        state, summary = "ok", "Plays fine"
-    else:
-        state, summary = "blocked", "Needs a manual look"
-        if removable:
-            summary = f"{removable} missing, others need a manual look"
+        return "partial", f"{removable} of {len(versions)} files missing"
+    if removable and removable == len(versions):
+        return "missing", "Only file missing" if removable == 1 else "All files missing"
+    if available == len(versions):
+        return "ok", "Plays fine"
+    if removable:
+        return "blocked", f"{removable} missing, others need a manual look"
+    return "blocked", "Needs a manual look"
+
+
+def _episode(fs: FsGuard, e: PlexItem) -> dict[str, Any]:
+    versions = [_version(fs, m, e) for m in e.media]
+    state, summary = _summarize(versions)
     return {
+        "key": str(e.rating_key), "rating_keys": [e.rating_key],
         "rating_key": e.rating_key, "title": e.title, "season": e.parent_index, "index": e.index,
         "thumb": e.thumb, "state": state, "summary": summary, "versions": versions,
+    }
+
+
+def _seasons(episodes: list[dict], item_type: str, title: str) -> list[dict]:
+    groups: dict[Any, list] = {}
+    for e in episodes:
+        groups.setdefault(e["season"] if item_type == "show" else 0, []).append(e)
+    seasons = []
+    for key in sorted(groups, key=lambda k: (k is None, k)):
+        eps = sorted(groups[key], key=lambda e: e["index"] or 0)
+        seasons.append({
+            "season": key,
+            "title": ("Specials" if key == 0 else f"Season {key}") if item_type == "show" else title,
+            "attention": sum(e["state"] != "ok" for e in eps),
+            "episodes": eps,
+        })
+    return seasons
+
+
+def _counts(episodes: list[dict]) -> dict[str, int]:
+    return {
+        "removable": sum(v["deletable"] for e in episodes for v in e["versions"]),
+        "attention": sum(e["state"] != "ok" for e in episodes),
+        "episodes": len(episodes),
+        "files": sum(len(v["parts"]) for e in episodes for v in e["versions"]),
     }
 
 
@@ -92,29 +123,62 @@ def check_item(plex: PlexClient, fs: FsGuard, rating_key: int) -> dict[str, Any]
         raise ValueError(f"unsupported item type {top.type!r}")
 
     episodes = [_episode(fs, e) for e in leaves]
-    groups: dict[Any, list] = {}
-    for e in episodes:
-        groups.setdefault(e["season"] if top.type == "show" else 0, []).append(e)
-    seasons = []
-    for key in sorted(groups, key=lambda k: (k is None, k)):
-        eps = sorted(groups[key], key=lambda e: e["index"] or 0)
-        seasons.append({
-            "season": key,
-            "title": ("Specials" if key == 0 else f"Season {key}") if top.type == "show" else top.title,
-            "attention": sum(e["state"] != "ok" for e in eps),
-            "episodes": eps,
-        })
-    files = sum(len(v["parts"]) for e in episodes for v in e["versions"])
     return {
-        "item": {"rating_key": top.rating_key, "type": top.type, "title": top.title, "year": top.year,
-                 "thumb": top.thumb, "art": top.art, "library": top.library_section_title},
-        "seasons": seasons,
-        "counts": {
-            "removable": sum(v["deletable"] for e in episodes for v in e["versions"]),
-            "attention": sum(e["state"] != "ok" for e in episodes),
-            "episodes": len(episodes),
-            "files": files,
-        },
+        "item": {"rating_key": top.rating_key, "rating_keys": [top.rating_key], "type": top.type,
+                 "title": top.title, "year": top.year, "thumb": top.thumb, "art": top.art,
+                 "library": top.library_section_title, "libraries": [top.library_section_title]},
+        "seasons": _seasons(episodes, top.type, top.title),
+        "counts": _counts(episodes),
         "duration_ms": int((time.monotonic() - t0) * 1000),
+        "checked_at": time.time(),
+    }
+
+
+def merge_checks(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Combine checks of the same title held in several libraries (e.g. Shows + Shows 4K).
+
+    Episodes are matched on (season, episode number); a movie becomes one entry. Every version keeps
+    its own rating_key and library, so selection, removal and the Radarr/Sonarr instance stay per copy.
+    """
+    if len(results) == 1:
+        return results[0]
+    types = {r["item"]["type"] for r in results}
+    if len(types) != 1:
+        raise ValueError("can only combine items of the same kind")
+    item_type = types.pop()
+    first = results[0]["item"]
+
+    merged: dict[Any, dict] = {}
+    for r in results:
+        for season in r["seasons"]:
+            for e in season["episodes"]:
+                if item_type == "movie":
+                    k = "movie"
+                elif e["season"] is not None and e["index"] is not None:
+                    k = (e["season"], e["index"])
+                else:
+                    k = ("rk", e["rating_key"])   # unnumbered: never merged
+                if k not in merged:
+                    merged[k] = {**e, "versions": list(e["versions"]), "rating_keys": list(e["rating_keys"]),
+                                 "key": e["key"] if item_type == "show" and k[0] == "rk"
+                                 else ("movie" if item_type == "movie" else f"s{k[0]}e{k[1]}")}
+                else:
+                    m = merged[k]
+                    m["versions"].extend(e["versions"])
+                    m["rating_keys"].extend(e["rating_keys"])
+                    m["thumb"] = m["thumb"] or e["thumb"]
+    episodes = list(merged.values())
+    for e in episodes:
+        e["state"], e["summary"] = _summarize(e["versions"])
+
+    return {
+        "item": {**first,
+                 "rating_keys": [r["item"]["rating_key"] for r in results],
+                 "libraries": [r["item"]["library"] for r in results],
+                 "art": first.get("art") or next((r["item"]["art"] for r in results if r["item"].get("art")), None),
+                 "thumb": first.get("thumb") or next((r["item"]["thumb"] for r in results if r["item"].get("thumb")), None)},
+        "seasons": _seasons(episodes, item_type, first["title"]),
+        "counts": _counts(episodes),
+        "duration_ms": sum(r["duration_ms"] for r in results),
         "checked_at": time.time(),
     }

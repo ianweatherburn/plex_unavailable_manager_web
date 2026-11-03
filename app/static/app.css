@@ -156,6 +156,9 @@ a:hover { color: var(--accent-hi); }
 .poster { position: relative; aspect-ratio: 2 / 3; border-radius: 8px; overflow: hidden;
   background: var(--surface-2); display: flex; align-items: flex-end; }
 .poster img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.badges { position: absolute; top: 6px; left: 6px; display: flex; gap: 4px; z-index: 1; }
+.badge { font-size: 10px; font-weight: 800; letter-spacing: .04em; padding: 2px 5px; border-radius: 4px;
+  background: rgba(0,0,0,.72); color: #fff; }
 .poster__fallback { padding: 8px; font-size: 12px; font-weight: 700; line-height: 1.15; color: rgba(255,255,255,.9); }
 .poster-card:hover .poster { outline: 2px solid var(--accent); outline-offset: 2px; }
 .poster-card__title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

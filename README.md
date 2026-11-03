@@ -8,9 +8,13 @@ symlinks into an InfiniDysk/NZBDav WebDAV mount. Works on desktop and as an iPho
 
 ## How it works
 
-1. **Browse** your Shows and Movies libraries as posters, or search.
+1. **Browse** your Shows and Movies libraries as posters, or search. In the **All** view, a title held
+   in more than one library (e.g. Shows and Shows 4K) is one poster with `HD`/`4K` badges; opening it
+   checks every copy together. Pick a single library chip to see only that library.
 2. **Open** a show or movie. Its files are checked on the spot (a few seconds): every version of
-   every episode is shown as *Plays fine*, *Missing* or *Needs a manual look*.
+   every episode is shown as *Plays fine*, *Missing* or *Needs a manual look*. With twins, each file
+   is labelled with its library, and removals and re-downloads stay per library (Shows → `sonarr`,
+   Shows 4K → `sonarr4k`, via `LIBRARY_MAPPINGS`).
 3. **Tick** the missing files you want gone (or **Select all missing**). Good copies beside them are
    never selectable. **Fix automatically** ticks everything that is safely removable for you.
 4. **Review** the sheet: what goes, what stays, and anything that would leave Plex entirely (that

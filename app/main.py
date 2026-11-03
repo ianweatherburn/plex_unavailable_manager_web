@@ -200,11 +200,14 @@ async def check(request: Request, payload: dict = Body(...)):
     guard = _require_auth_json(request)
     if guard:
         return guard
+    keys = payload.get("rating_keys") or ([payload["rating_key"]] if payload.get("rating_key") else [])
     try:
-        rating_key = int(payload.get("rating_key"))
+        keys = [int(k) for k in keys]
     except (TypeError, ValueError):
-        return JSONResponse({"ok": False, "error": "rating_key is required."}, status_code=400)
-    result = await manager.check(rating_key)
+        keys = []
+    if not keys:
+        return JSONResponse({"ok": False, "error": "rating_keys is required."}, status_code=400)
+    result = await manager.check(keys)
     return JSONResponse(result, status_code=200 if result.get("ok") else 502)
 
 

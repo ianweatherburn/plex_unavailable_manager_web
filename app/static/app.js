@@ -176,13 +176,34 @@
       `<button type="button" class="chip${state.section === s ? " is-on" : ""}" data-section="${esc(s)}">${s === "all" ? "All" : esc(s)}</button>`).join("");
     $$("[data-section]", chips).forEach((b) => b.addEventListener("click", () => { state.section = b.dataset.section; renderGrid(); }));
 
-    state.filtered = lib.items.filter((it) =>
-      (state.section === "all" || it.library_name === state.section) &&
-      (!state.query || it.title.toLowerCase().includes(state.query)));
+    state.filtered = displayItems(lib);
     state.rendered = 0;
     $("#poster-grid").innerHTML = state.filtered.length ? "" :
       `<div class="empty">${state.query ? "Nothing matches that search." : "This library is empty."}</div>`;
     renderMore();
+  }
+
+  // In "All", the same title held in several libraries (Shows + Shows 4K) is one poster: Plex gives
+  // both the same match id (guid). Picking a single library chip shows that library's items only.
+  function libBadge(name) { return /4k|uhd|2160/i.test(name || "") ? "4K" : "HD"; }
+  function displayItems(lib) {
+    const items = lib.items.filter((it) =>
+      (state.section === "all" || it.library_name === state.section) &&
+      (!state.query || it.title.toLowerCase().includes(state.query)));
+    const merge = state.section === "all" && lib.sections.length > 1;
+    const out = [], byGuid = new Map();
+    items.forEach((it) => {
+      const twin = merge && it.guid ? byGuid.get(it.guid) : null;
+      if (twin && twin.ids.length < 4) {
+        twin.ids.push(it.id); twin.libs.push(it.library_name);
+        twin.seasons = Math.max(twin.seasons || 0, it.seasons || 0) || null;
+        return;
+      }
+      const e = { ...it, ids: [it.id], libs: [it.library_name] };
+      out.push(e);
+      if (merge && it.guid) byGuid.set(it.guid, e);
+    });
+    return out;
   }
 
   function renderMore() {
@@ -190,10 +211,14 @@
     const next = state.filtered.slice(state.rendered, state.rendered + PAGE);
     const multi = (state.lib[state.type]?.sections.length || 0) > 1;
     grid.insertAdjacentHTML("beforeend", next.map((it) => {
-      const meta = [it.year, it.seasons ? plural(it.seasons, "season") : null, multi && state.section === "all" ? it.library_name : null]
-        .filter(Boolean).join(" · ");
-      return `<button type="button" class="poster-card" data-key="${esc(it.id)}">
-        <div class="poster">${posterHtml(it.thumb, it.title)}</div>
+      const twins = it.libs.length > 1;
+      const meta = [it.year, it.seasons ? plural(it.seasons, "season") : null].filter(Boolean).join(" · ");
+      // In "All", every poster says which libraries hold it (HD, 4K, or both).
+      const badges = multi && state.section === "all"
+        ? `<span class="badges">${[...new Set(it.libs.map(libBadge))].map((b) => `<span class="badge">${b}</span>`).join("")}</span>` : "";
+      return `<button type="button" class="poster-card" data-key="${esc(it.ids.join(","))}"
+        aria-label="${esc(it.title)}${twins ? ` (in ${esc(it.libs.join(" and "))})` : ""}">
+        <div class="poster">${posterHtml(it.thumb, it.title)}${badges}</div>
         <span class="poster-card__title">${esc(it.title)}</span>
         <span class="poster-card__meta">${esc(meta)}</span></button>`;
     }).join(""));
@@ -209,8 +234,9 @@
 
   // ── Item: check on request ─────────────────────────────────────────
   function libraryMeta(key) {
+    const first = String(key).split(",")[0];
     for (const t of ["show", "movie"]) {
-      const it = state.lib[t]?.items.find((x) => x.id === String(key));
+      const it = state.lib[t]?.items.find((x) => x.id === first);
       if (it) return it;
     }
     return null;
@@ -249,11 +275,11 @@
     status.innerHTML = `<svg class="ico spin" viewBox="0 0 24 24" aria-hidden="true" style="width:14px;height:14px;vertical-align:-2px"><path d="M21 12a9 9 0 1 1-3-6.7"/></svg> Checking files…`;
     $("#btn-check").disabled = $("#btn-auto").disabled = true;
     try {
-      const r = await api("/api/check", { rating_key: Number(key) });
+      const r = await api("/api/check", { rating_keys: key.split(",").map(Number) });
       if (state.itemKey !== key) return null;
       state.item = r;
       const meta = libraryMeta(key);
-      renderHero({ ...r.item, seasons: meta?.seasons });
+      renderHero({ ...r.item, seasons: meta?.seasons, library: (r.item.libraries || [r.item.library]).join(" + ") });
       const took = r.duration_ms < 1000 ? "under a second" : `${(r.duration_ms / 1000).toFixed(r.duration_ms < 10000 ? 1 : 0)} s`;
       status.textContent = `Checked just now · ${plural(r.counts.files, "file")} in ${took}`;
       // keep only selections that are still removable
@@ -263,7 +289,7 @@
         const first = r.seasons.find((s) => s.attention) || r.seasons[0];
         state.season = first ? first.season : null;
       }
-      r.seasons.forEach((s) => s.episodes.forEach((e) => { if (e.state !== "ok") state.open.add(e.rating_key); }));
+      r.seasons.forEach((s) => s.episodes.forEach((e) => { if (e.state !== "ok") state.open.add(e.key); }));
       renderItem();
       return r;
     } catch (e) {
@@ -279,8 +305,23 @@
   function allVersions() {
     const out = [];
     (state.item?.seasons || []).forEach((s) => s.episodes.forEach((ep) => ep.versions.forEach((ver) =>
-      out.push({ key: `${ep.rating_key}:${ver.media_id}`, ep, ver }))));
+      out.push({ key: vkey(ver), ep, ver }))));
     return out;
+  }
+  const vkey = (v) => `${v.rating_key}:${v.media_id}`;
+  const multiLib = () => (state.item?.item.libraries || []).length > 1;
+  const resOf = (v) => v.label.split(" · ")[0];
+  const shortLabel = (v) => multiLib() ? `${resOf(v)} (${v.library})` : resOf(v);
+
+  // Per episode card: which library copies disappear entirely if the selection is removed.
+  function cardImpact(ep) {
+    const sel = ep.versions.filter((v) => state.selected.has(vkey(v)));
+    const lost = [...new Set(ep.versions.map((v) => v.rating_key))]
+      .filter((rk) => ep.versions.filter((v) => v.rating_key === rk).every((v) => state.selected.has(vkey(v))));
+    const lostLibs = [...new Set(ep.versions.filter((v) => lost.includes(v.rating_key)).map((v) => v.library))];
+    const stays = ep.versions.filter((v) => !state.selected.has(vkey(v)));
+    const stayLibs = [...new Set(stays.filter((v) => v.class === "available").map((v) => v.library))];
+    return { sel, lost, lostLibs, stays, stayLibs };
   }
 
   function epName(ep) {
@@ -333,15 +374,16 @@
   }
 
   function epCard(ep) {
-    const isOpen = state.open.has(ep.rating_key);
-    const selCount = ep.versions.filter((v) => state.selected.has(`${ep.rating_key}:${v.media_id}`)).length;
-    const leaving = selCount > 0 && selCount === ep.versions.length;
+    const isOpen = state.open.has(ep.key);
+    const impact = cardImpact(ep);
+    const selCount = impact.sel.length;
+    const leaving = impact.lost.length > 0;
     const isMovie = state.item.item.type === "movie";
     const num = isMovie ? (state.item.item.year || "Movie") : `Episode ${ep.index ?? "?"}`;
     const summary = selCount && !isOpen ? `${ep.summary} · ${selCount} selected` : ep.summary;
     const versions = isOpen ? ep.versions.map((v) => verRow(ep, v)).join("") : "";
-    return `<article class="ep${isOpen ? " is-open" : ""}${leaving ? " ep--leaving" : ""}" data-ep="${ep.rating_key}">
-      <button type="button" class="ep__head" data-toggle="${ep.rating_key}" aria-expanded="${isOpen}">
+    return `<article class="ep${isOpen ? " is-open" : ""}${leaving ? " ep--leaving" : ""}" data-ep="${esc(ep.key)}">
+      <button type="button" class="ep__head" data-toggle="${esc(ep.key)}" aria-expanded="${isOpen}">
         ${stillHtml(ep.thumb)}
         <span class="ep__text">
           <span class="ep__num">${esc(num)}</span>
@@ -355,25 +397,29 @@
   }
 
   function verRow(ep, v) {
-    const key = `${ep.rating_key}:${v.media_id}`;
+    const key = vkey(v);
+    const label = multiLib() ? `${v.library} · ${v.label}` : v.label;
     if (v.deletable) {
-      const others = ep.versions.filter((x) => x.media_id !== v.media_id && x.class === "available").length;
-      const detail = others ? v.detail : `${v.detail.split(" · ")[0]} · leaves Plex until re-downloaded`;
+      const sameCopyOk = ep.versions.some((x) => x !== v && x.rating_key === v.rating_key && x.class === "available");
+      const elsewhere = [...new Set(ep.versions.filter((x) => x.rating_key !== v.rating_key && x.class === "available").map((x) => x.library))];
+      const detail = sameCopyOk ? v.detail
+        : elsewhere.length ? `${v.detail.split(" · ")[0]} · leaves ${v.library}, still in ${elsewhere.join(", ")}`
+        : `${v.detail.split(" · ")[0]} · leaves Plex until re-downloaded`;
       return `<label class="ver ver--missing">
         <input type="checkbox" data-sel="${key}"${state.selected.has(key) ? " checked" : ""}>
-        <span class="ver__text"><span class="ver__label">${esc(v.label)}</span>
+        <span class="ver__text"><span class="ver__label">${esc(label)}</span>
         <span class="ver__detail">${esc(detail)}</span></span></label>`;
     }
     if (v.class === "available") {
       return `<div class="ver ver--ok">
         <svg class="ico" viewBox="0 0 24 24" role="img" aria-label="Available"><path d="M5 12l5 5 9-10"/></svg>
-        <span class="ver__text"><span class="ver__label">${esc(v.label)}</span>
+        <span class="ver__text"><span class="ver__label">${esc(label)}</span>
         <span class="ver__detail">${esc(v.detail)} · kept</span></span></div>`;
     }
     const path = v.parts.map((p) => p.file).join("\n");
     return `<div class="ver ver--blocked">
       <svg class="ico" viewBox="0 0 24 24" role="img" aria-label="Needs a manual look"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><path d="M12 16h.01"/></svg>
-      <span class="ver__text"><span class="ver__label">${esc(v.label)}</span>
+      <span class="ver__text"><span class="ver__label">${esc(label)}</span>
       <span class="ver__detail">${esc(v.detail)} · left alone</span>
       <span class="ver__path">${esc(path)}</span></span></div>`;
   }
@@ -381,8 +427,8 @@
   $("#episodes").addEventListener("click", (e) => {
     const t = e.target.closest("[data-toggle]");
     if (!t) return;
-    const rk = Number(t.dataset.toggle);
-    state.open.has(rk) ? state.open.delete(rk) : state.open.add(rk);
+    const k = t.dataset.toggle;
+    state.open.has(k) ? state.open.delete(k) : state.open.add(k);
     renderItem();
   });
   $("#episodes").addEventListener("change", (e) => {
@@ -394,24 +440,19 @@
   $("#btn-select-all").addEventListener("click", () => {
     const season = state.item.seasons.find((s) => s.season === state.season) || state.item.seasons[0];
     season.episodes.forEach((ep) => ep.versions.forEach((v) => {
-      if (v.deletable) { state.selected.add(`${ep.rating_key}:${v.media_id}`); state.open.add(ep.rating_key); }
+      if (v.deletable) { state.selected.add(vkey(v)); state.open.add(ep.key); }
     }));
     renderItem();
   });
 
   function selectionGroups() {
     const keep = [], leave = [];
-    const byEp = new Map();
-    allVersions().forEach(({ key, ep, ver }) => {
-      if (!state.selected.has(key)) return;
-      if (!byEp.has(ep.rating_key)) byEp.set(ep.rating_key, { ep, vers: [] });
-      byEp.get(ep.rating_key).vers.push(ver);
-    });
-    byEp.forEach(({ ep, vers }) => {
-      const stays = ep.versions.filter((v) => !vers.includes(v));
-      const row = { ep, vers, stays };
-      (stays.length ? keep : leave).push(row);
-    });
+    (state.item?.seasons || []).forEach((s) => s.episodes.forEach((ep) => {
+      const imp = cardImpact(ep);
+      if (!imp.sel.length) return;
+      const row = { ep, vers: imp.sel, stays: imp.stays, lostLibs: imp.lostLibs, stayLibs: imp.stayLibs };
+      (imp.lost.length ? leave : keep).push(row);
+    }));
     return { keep, leave };
   }
 
@@ -424,7 +465,10 @@
     $("#select-count").textContent = `${plural(n, "missing file")} selected`;
     const subs = [];
     if (keep.length) subs.push(`${plural(keep.length, "good copy", "good copies")} ${keep.length === 1 ? "stays" : "stay"}`);
-    if (leave.length) subs.push(`${plural(leave.length, state.item.item.type === "movie" ? "movie" : "episode")} ${leave.length === 1 ? "leaves" : "leave"} Plex`);
+    if (leave.length) {
+      const where = leave.every((g) => g.stayLibs.length) ? [...new Set(leave.flatMap((g) => g.lostLibs))].join(", ") : "Plex";
+      subs.push(`${plural(leave.length, state.item.item.type === "movie" ? "movie" : "episode")} ${leave.length === 1 ? "leaves" : "leave"} ${where}`);
+    }
     $("#select-sub").textContent = subs.join(" · ");
   }
 
@@ -433,7 +477,7 @@
     const r = await runCheck();  // always fresh
     if (!r) return;
     state.selected.clear();
-    allVersions().forEach(({ key, ver, ep }) => { if (ver.deletable) { state.selected.add(key); state.open.add(ep.rating_key); } });
+    allVersions().forEach(({ key, ver, ep }) => { if (ver.deletable) { state.selected.add(key); state.open.add(ep.key); } });
     renderItem();
     if (!state.selected.size) { toast("Nothing to fix. Every file is present or needs a manual look."); return; }
     openReview(true);
@@ -455,17 +499,21 @@
     mode.textContent = state.practice ? "PRACTICE" : "LIVE";
     mode.className = "tag " + (state.practice ? "tag--practice" : "tag--live");
 
-    const row = ({ ep, vers, stays }, leaving) => {
+    const row = ({ ep, vers, stays, lostLibs, stayLibs }, leaving) => {
       const title = isMovie ? ep.title : `${show} · S${ep.season} E${ep.index}`;
-      const sub = leaving
-        ? (ep.versions.length > 1 ? "All copies missing." : "Only copy.") + " Watch history for it is lost."
-        : `${vers.map((v) => v.label.split(" · ")[0]).join(", ")} removed · ${stays.map((v) => v.label.split(" · ")[0]).join(", ")} stays`;
+      const sub = !leaving
+        ? `${vers.map(shortLabel).join(", ")} removed · ${stays.map(shortLabel).join(", ")} stays`
+        : stayLibs.length
+          ? `Leaves ${lostLibs.join(", ")} (watch history there is lost) · still in ${stayLibs.join(", ")}`
+          : (ep.versions.length > 1 ? "All copies missing." : "Only copy.") + " Watch history for it is lost.";
       return `<div class="rv-row${leaving ? " rv-row--leave" : ""}">${stillHtml(ep.thumb, "still still--sm")}
         <div class="rv-row__text"><span class="rv-row__title">${esc(title)}</span><span class="rv-row__sub">${esc(sub)}</span></div></div>`;
     };
     $("#rv-keep").innerHTML = keep.length
       ? `<span class="rv-group__title rv-group__title--keep">GOOD COPY STAYS · ${keep.length}</span>` + keep.map((g) => row(g, false)).join("") : "";
-    const leaveWord = isMovie ? "MOVIE LEAVES PLEX" : (leave.length === 1 ? "EPISODE LEAVES PLEX" : "EPISODES LEAVE PLEX");
+    const partial = leave.length && leave.every((g) => g.stayLibs.length);
+    const target = partial ? [...new Set(leave.flatMap((g) => g.lostLibs))].join(", ").toUpperCase() : "PLEX";
+    const leaveWord = `${isMovie ? "MOVIE" : (leave.length === 1 ? "EPISODE" : "EPISODES")} ${leave.length === 1 ? "LEAVES" : "LEAVE"} ${target}`;
     $("#rv-leave").innerHTML = leave.length
       ? `<span class="rv-group__title rv-group__title--leave">${leaveWord} · ${leave.length}</span>` + leave.map((g) => row(g, true)).join("") : "";
 
@@ -474,15 +522,21 @@
     $("#rv-redownload").checked = searchMode !== "off";
     $("#rv-redownload-title").textContent = `Re-download with ${arrName()}`;
     const seasons = [...new Set(leave.concat(keep).map((g) => g.ep.season))].filter((s) => s !== null && s !== undefined);
-    $("#rv-redownload-sub").textContent = isMovie ? "Rescan, monitor, then search"
-      : `Rescan, monitor ${seasons.map((s) => "S" + s).join(", ") || "the season"}, then search`;
+    $("#rv-redownload-sub").textContent = (isMovie ? "Rescan, monitor, then search"
+      : `Rescan, monitor ${seasons.map((s) => "S" + s).join(", ") || "the season"}, then search`)
+      + (multiLib() ? " · each library uses its own instance" : "");
 
     const ack = $("#rv-ack");
     ack.checked = false;
     $("#rv-ack-row").hidden = leave.length === 0;
+    const name0 = leave[0] ? (isMovie ? leave[0].ep.title : `S${leave[0].ep.season} E${leave[0].ep.index}`) : "";
     $("#rv-ack-text").textContent = leave.length === 1
-      ? `I understand ${isMovie ? leave[0].ep.title : `S${leave[0].ep.season} E${leave[0].ep.index}`} leaves Plex until it is downloaded again`
-      : `I understand ${leave.length} ${isMovie ? "movies" : "episodes"} leave Plex until they are downloaded again`;
+      ? (leave[0].stayLibs.length
+        ? `I understand ${name0} leaves ${leave[0].lostLibs.join(", ")} (it stays in ${leave[0].stayLibs.join(", ")})`
+        : `I understand ${name0} leaves Plex until it is downloaded again`)
+      : (partial
+        ? `I understand ${leave.length} ${isMovie ? "movies" : "episodes"} leave ${target === "PLEX" ? "Plex" : [...new Set(leave.flatMap((g) => g.lostLibs))].join(", ")} (other copies stay)`
+        : `I understand ${leave.length} ${isMovie ? "movies" : "episodes"} leave Plex until they are downloaded again`);
     updateGo();
     $("#review").showModal();
   }
@@ -522,7 +576,7 @@
         title: state.item.item.title, itemKey: state.itemKey, dryRun: r.dry_run, redownload,
         arrName: arrName(),
         items: allVersions().filter((v) => state.selected.has(v.key))
-          .map(({ key, ep, ver }) => ({ key, name: epName(ep), thumb: ep.thumb, version: ver.label.split(" · ")[0] })),
+          .map(({ key, ep, ver }) => ({ key, name: epName(ep), thumb: ep.thumb, version: shortLabel(ver) })),
       };
       const all = store.get(LABELS_KEY, {});
       all[r.job_id] = labels;

@@ -32,7 +32,7 @@ from core.pushover import PushoverClient
 from core.safety.audit import AuditEntry, AuditLog
 from core.safety.executor import BatchRequest, Executor, Selection
 from core.safety.fs_guard import FsGuard, PathMapper
-from core.safety.inspector import check_item
+from core.safety.inspector import check_item, merge_checks
 from core.safety.plex_guard import PlexClient
 from core.safety.target_index import (InfiniDyskDbIndex, ScandirIndex, TargetIndexError,
                                       WebDavIndex)
@@ -312,6 +312,9 @@ class JobManager:
                     "year": getattr(obj, "year", None),
                     "library_name": section.title,
                     "thumb": getattr(obj, "thumb", None),
+                    # Plex's own match id: identical for the same title in Shows and Shows 4K. Used to
+                    # show those twins as one poster. Unmatched/local items never merge.
+                    "guid": _match_guid(getattr(obj, "guid", None)),
                     "seasons": getattr(obj, "childCount", None) if media_type == "show" else None,
                     "sort_key": (getattr(obj, "titleSort", None) or obj.title).lower(),
                 })
@@ -384,17 +387,26 @@ class JobManager:
 
     # ── Check (on request, one movie or show) ─────────────────────────
 
-    async def check(self, rating_key: int) -> dict:
+    MAX_CHECK_ITEMS = 4
+
+    async def check(self, rating_keys) -> dict:
+        """Check one title. Several rating keys = the same title in several libraries (e.g. Shows and
+        Shows 4K); they are checked together and merged into one result."""
         if self.safety_error:
             return {"ok": False, "error": self.safety_error}
         if not self.config.plex_token:
             return {"ok": False, "error": "PLEX_TOKEN is not set."}
+        keys = [int(k) for k in (rating_keys if isinstance(rating_keys, (list, tuple)) else [rating_keys])]
+        keys = list(dict.fromkeys(keys))
+        if not keys or len(keys) > self.MAX_CHECK_ITEMS:
+            return {"ok": False, "error": f"Check 1 to {self.MAX_CHECK_ITEMS} items at a time."}
 
         def _run():
             index = self.target_index()
             if isinstance(index, InfiniDyskDbIndex):
-                index.load()  # raises TargetIndexError with a readable reason
-            return check_item(self.guarded_plex(), self.fs_guard(index), rating_key)
+                index.load()  # one query, shared by every item in this check
+            guard = self.fs_guard(index)
+            return merge_checks([check_item(self.guarded_plex(), guard, k) for k in keys])
 
         try:
             result = await asyncio.to_thread(_run)
@@ -946,6 +958,14 @@ class JobManager:
         self.purged_items = {}
         self._rescan_commands = {}
         await job.emit("arr_search_result", {"pending_arr_search": 0})
+
+
+def _match_guid(guid):
+    if not guid or not isinstance(guid, str):
+        return None
+    if guid.startswith(("local://", "com.plexapp.agents.none")):
+        return None
+    return guid
 
 
 class _ArrPart:

@@ -20,19 +20,19 @@ class FakePlex:
         self.requests: list[tuple[str, str]] = []
         self.delete_status = 200
 
-    def add_show(self, rk, title="Show"):
+    def add_show(self, rk, title="Show", library="Shows"):
         self.items[rk] = {"ratingKey": str(rk), "type": "show", "title": title, "year": 2021,
-                          "thumb": f"/library/metadata/{rk}/thumb/1", "librarySectionTitle": "Shows"}
+                          "thumb": f"/library/metadata/{rk}/thumb/1", "librarySectionTitle": library}
 
-    def add_movie(self, rk, media, title="Movie"):
+    def add_movie(self, rk, media, title="Movie", library="Movies"):
         self.items[rk] = {"ratingKey": str(rk), "type": "movie", "title": title, "year": 2020,
-                          "librarySectionTitle": "Movies", "Media": media}
+                          "librarySectionTitle": library, "Media": media}
 
-    def add_episode(self, rk, media, show=None, season=1):
+    def add_episode(self, rk, media, show=None, season=1, index=None, library="Shows"):
         self.items[rk] = {"ratingKey": str(rk), "type": "episode", "title": f"Ep{rk}",
-                          "grandparentTitle": "Show", "parentIndex": season, "index": rk,
+                          "grandparentTitle": "Show", "parentIndex": season, "index": rk if index is None else index,
                           "grandparentRatingKey": str(show) if show else None,
-                          "librarySectionID": 2, "librarySectionTitle": "Shows", "Media": media}
+                          "librarySectionID": 2, "librarySectionTitle": library, "Media": media}
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append((request.method, request.url.path))
