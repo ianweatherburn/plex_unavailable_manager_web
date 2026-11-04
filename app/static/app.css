@@ -451,3 +451,14 @@ a:hover { color: var(--accent-hi); }
 .season-tools { display: flex; justify-content: flex-end; margin: -12px 0 0; }
 .season-tools .link-btn { font-size: 13px; }
 .season-head.season-head--btn { margin: 4px 0 8px; }
+
+/* One Radarr/Sonarr panel per run */
+.prog-arr { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; border-radius: 12px;
+  background: var(--surface); border: 1px solid var(--line); font-size: 14px; margin-bottom: 12px; }
+.prog-arr[hidden] { display: none; }
+.prog-arr .step__dot { margin-top: 5px; flex-shrink: 0; }
+.prog-arr--active { border-color: var(--accent); }
+.prog-arr--error { border-color: var(--bad); }
+.prog-arr--active .step__dot { border-color: var(--accent); }
+.prog-arr--done .step__dot { background: var(--ok); border-color: var(--ok); }
+.prog-arr--error .step__dot { background: var(--bad); border-color: var(--bad); }

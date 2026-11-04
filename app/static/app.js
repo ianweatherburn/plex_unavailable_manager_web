@@ -784,8 +784,10 @@
     renderProgress();
   }
 
+  // A file is finished once it is removed (check, link, Plex). Radarr/Sonarr run once per title for the
+  // whole run afterwards, so they are shown in one panel above the cards, not as a step of every file.
   function cardStatus(c) {
-    const vals = Object.values(c.steps);
+    const vals = Object.entries(c.steps).filter(([n]) => n !== "arr").map(([, s]) => s);
     if (vals.some((s) => s.state === "error")) return ["error", vals.find((s) => s.state === "error").text || "Failed"];
     if (vals.some((s) => s.state === "skipped")) return ["skipped", vals.find((s) => s.state === "skipped").text || "Skipped"];
     if (vals.every((s) => s.state === "done")) return ["done", state.progress.labels.dryRun ? "Done (practice)" : "Done"];
@@ -805,15 +807,46 @@
     if (bulkView.since && !$("#view-health").hidden) drawBulkCurrent();
   }, 1000);
 
+  // Coalesce redraws: a run with 170 files sends hundreds of step events; draw at most once a frame.
+  let renderQueued = false;
   function renderProgress() {
+    if (renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => { renderQueued = false; drawProgress(); });
+  }
+  function arrPanel(p) {
+    const arr = [...p.cards.values()].map((c) => c.steps.arr).filter(Boolean);
+    const box = $("#prog-arr");
+    const used = arr.filter((s) => s.state !== "wait" && s.state !== "skip-wait");
+    if (!arr.length || (!used.length && !p.done)) {
+      const any = arr.length && [...p.cards.values()].some((c) => cardStatus(c)[0] === "done");
+      box.hidden = !arr.length;
+      box.className = "prog-arr";
+      const what = `${p.labels.arrName || "Radarr/Sonarr"} ${p.labels.redownload ? "refresh and re-download" : "refresh"}`;
+      box.innerHTML = `<span class="step__dot"></span><span>${esc(what)} runs once the removals are done${any ? "…" : ""}</span>`;
+      return;
+    }
+    const active = used.filter((s) => s.state === "active");
+    const err = used.find((s) => s.state === "error");
+    const done = used.find((s) => s.state === "done" && !/^Covered by/.test(s.text || ""));
+    const state = active.length ? "active" : err ? "error" : "done";
+    const text = active.length ? (active[0].text || `Asking ${p.labels.arrName}`) : (err || done || used[0]).text;
+    const since = active.length ? Math.min(...active.map((s) => s.since || Date.now())) : null;
+    box.hidden = false;
+    box.className = `prog-arr prog-arr--${state}`;
+    box.innerHTML = `<span class="step__dot"></span><span>${esc(text)}${since ? `<span data-since="${since}">${elapsed(since)}</span>` : ""}`
+      + `${state === "active" ? `<span class="muted small"> · once per title; can take a few minutes for a big show</span>` : ""}</span>`;
+  }
+  function drawProgress() {
     const p = state.progress;
     if (!p) return;
     let finished = 0;
+    arrPanel(p);
     $("#prog-items").innerHTML = [...p.cards.values()].map((c) => {
       const [st, text] = cardStatus(c);
       if (st === "done" || st === "error" || st === "skipped") finished++;
       const showSteps = st !== "wait";
-      const steps = Object.entries(c.steps).map(([name, s]) => {
+      const steps = Object.entries(c.steps).filter(([name]) => name !== "arr").map(([name, s]) => {
         const label = s.text || (name === "arr"
           ? `Ask ${p.labels.arrName || "Radarr/Sonarr"} to ${p.labels.redownload ? "refresh and re-download" : "refresh"}` : STEP_LABELS[name]);
         return `<li class="step step--${s.state}"><span class="step__dot"></span><span>${esc(label)}${s.state === "active" && s.since ? `<span data-since="${s.since}">${elapsed(s.since)}</span>` : ""}</span></li>`;
@@ -828,7 +861,7 @@
     $("#prog-fill").style.width = `${Math.round((finished / total) * 100)}%`;
     $("#prog-bar").setAttribute("aria-valuemax", String(total));
     $("#prog-bar").setAttribute("aria-valuenow", String(finished));
-    $("#prog-count").textContent = `${finished} of ${p.cards.size}`;
+    $("#prog-count").textContent = `${finished} of ${p.cards.size}${finished === p.cards.size && !p.done ? " removed" : ""}`;
   }
 
   function onStep(ev) {
