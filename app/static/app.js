@@ -1065,7 +1065,7 @@
   // ── Health: library-wide scan (read-only) ──────────────────────────
   const HEALTH_LIBS_KEY = "pum.healthLibs";
   const bulkView = { title: "", since: null, text: "" };
-  const health = { libs: [], selected: null, latest: null, filter: "all", following: null, flash: null };
+  const health = { finished: new Set(), libs: [], selected: null, latest: null, filter: "all", following: null, flash: null };
 
   async function loadHealth() {
     try {
@@ -1083,8 +1083,10 @@
     renderHealthSetup();
     renderHealthResults();
     const job = lastStatus?.job;
-    if (job && job.kind === "scan" && !job.done && health.following !== job.id) followScan(job.id);
-    if (job && job.kind === "bulk" && !job.done && health.following !== job.id) followBulk(job.id);
+    // health.finished: jobs this page has already seen end (lastStatus can still call them running).
+    const fresh = job && !job.done && health.following !== job.id && !health.finished.has(job.id);
+    if (fresh && job.kind === "scan") followScan(job.id);
+    if (fresh && job.kind === "bulk") followBulk(job.id);
   }
 
   function renderHealthSetup() {
@@ -1134,6 +1136,10 @@
     (libraries || [...health.selected]).forEach((l) => { bars[l] = { done: 0, total: null }; });
     $("#health-setup").hidden = true;
     $("#health-progress").hidden = false;
+    health.scanning = true;
+    $("#health-results").hidden = true;
+    $("#btn-health-csv").hidden = true;
+    $("#health-bulk").hidden = true;
     $("#btn-scan-stop").disabled = false;
     $("#health-found").textContent = "";
     renderBars(bars);
@@ -1143,6 +1149,8 @@
       settled = true;
       if (es) es.close();
       health.following = null;
+      health.scanning = false;
+      health.finished.add(jobId);
       $("#health-progress").hidden = true;
       $("#health-setup").hidden = false;
       await loadHealth();
@@ -1192,8 +1200,9 @@
 
   function renderHealthResults() {
     const L = health.latest;
-    $("#health-results").hidden = !L;
-    $("#btn-health-csv").hidden = !(L && L.rows && L.rows.length);
+    // While a scan runs, the old results stay hidden: they'd be mistaken for the new ones.
+    $("#health-results").hidden = !L || health.scanning;
+    $("#btn-health-csv").hidden = !(L && L.rows && L.rows.length) || health.scanning;
     $("#health-note").textContent = (L ? `Last scan ${whenText(L.finished_at)}. ` : "")
       + "Usually under a minute; very large libraries can take a few minutes. It keeps running if you leave this screen.";
     if (!L) return;
@@ -1400,6 +1409,7 @@
       settled = true;
       if (es) es.close();
       health.following = null;
+      health.finished.add(jobId);
       bulkView.title = ""; bulkView.since = null;
       $("#btn-bulk-stop").hidden = true;
       $("#btn-bulk-close").hidden = false;

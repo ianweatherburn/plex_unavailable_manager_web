@@ -174,7 +174,10 @@
       </div>
 
       <div class="card" id="health-progress" hidden>
-        <div class="health-prog__head"><strong>Scanning…</strong><span class="muted" id="health-found"></span></div>
+        <div class="health-prog__head">
+          <svg class="ico spin health-prog__spin" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/></svg>
+          <strong>Scanning…</strong><span class="muted" id="health-found"></span></div>
+        <p class="muted small health-prog__note">The previous results are hidden until this scan finishes; you can leave this screen.</p>
         <div id="health-bars" class="health-bars"></div>
         <button type="button" class="btn btn--quiet btn--block" id="btn-scan-stop">Stop scan</button>
       </div>
