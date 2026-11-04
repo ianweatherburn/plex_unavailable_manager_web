@@ -307,6 +307,13 @@
       <p class="sheet__lede">These files are already gone from storage. This removes their broken links from your Plex folders and clears them from Plex. Good copies and your downloads are never touched.</p>
       <div id="rv-keep" class="rv-group"></div>
       <div id="rv-leave" class="rv-group"></div>
+      <label class="setting setting--card" id="rv-bg-row">
+        <span class="setting__text">
+          <span class="setting__title">Run in the background</span>
+          <span class="muted" id="rv-bg-sub">Finish now; Radarr/Sonarr work is queued (see Activity)</span>
+        </span>
+        <input type="checkbox" id="rv-bg" class="switch" />
+      </label>
       <label class="setting setting--card" id="rv-refresh-row">
         <span class="setting__text">
           <span class="setting__title" id="rv-refresh-title">Refresh Radarr/Sonarr</span>
@@ -320,13 +327,6 @@
           <span class="muted" id="rv-redownload-sub"></span>
         </span>
         <input type="checkbox" id="rv-redownload" class="switch" />
-      </label>
-      <label class="setting setting--card" id="rv-bg-row">
-        <span class="setting__text">
-          <span class="setting__title">Run in the background</span>
-          <span class="muted" id="rv-bg-sub">Finish now; Radarr/Sonarr work is queued (see Activity)</span>
-        </span>
-        <input type="checkbox" id="rv-bg" class="switch" />
       </label>
       <label class="ack" id="rv-ack-row" hidden>
         <input type="checkbox" id="rv-ack" />
@@ -348,6 +348,13 @@
       </div>
       <p class="sheet__lede" id="bk-lede"></p>
       <ul class="bk-list" id="bk-list"></ul>
+      <label class="setting setting--card" id="bk-bg-row">
+        <span class="setting__text">
+          <span class="setting__title">Run in the background</span>
+          <span class="muted" id="bk-bg-sub">Finish now; Radarr/Sonarr work is queued (see Activity)</span>
+        </span>
+        <input type="checkbox" id="bk-bg" class="switch" />
+      </label>
       <label class="setting setting--card" id="bk-refresh-row">
         <span class="setting__text">
           <span class="setting__title" id="bk-refresh-title">Refresh Radarr/Sonarr</span>
@@ -361,13 +368,6 @@
           <span class="muted">Refresh, monitor, then search · once at the end</span>
         </span>
         <input type="checkbox" id="bk-redownload" class="switch" />
-      </label>
-      <label class="setting setting--card" id="bk-bg-row">
-        <span class="setting__text">
-          <span class="setting__title">Run in the background</span>
-          <span class="muted" id="bk-bg-sub">Finish now; Radarr/Sonarr work is queued (see Activity)</span>
-        </span>
-        <input type="checkbox" id="bk-bg" class="switch" />
       </label>
       <label class="ack" id="bk-ack-row" hidden>
         <input type="checkbox" id="bk-ack" />
