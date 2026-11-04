@@ -370,7 +370,7 @@ class JobManager:
         # refresh_after_removal starts from REFRESH_ARR_AFTER_PURGE (default true); the Settings page
         # then overrides it for every device.
         return {**self.SETTINGS_DEFAULTS, "refresh_after_removal": bool(self.config.refresh_arr_after_purge),
-                "background_arr": True}
+                "background_arr": True, "search_history_size": 20}
 
     def get_settings(self) -> dict:
         defaults = self._settings_defaults()
@@ -389,15 +389,61 @@ class JobManager:
         settings = self.get_settings()
         for key, default in self._settings_defaults().items():
             if key in changes:
-                if not isinstance(changes[key], type(default)):
+                v = changes[key]
+                if not isinstance(v, type(default)) or (isinstance(default, int) and isinstance(v, bool)
+                                                         and not isinstance(default, bool)):
                     raise ValueError(f"{key} must be {type(default).__name__}")
-                settings[key] = changes[key]
+                if key == "search_history_size" and not 0 <= v <= 100:
+                    raise ValueError("search_history_size must be between 0 and 100")
+                settings[key] = v
         path = self._settings_path()
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(settings, f, indent=2)
         os.replace(tmp, path)  # atomic
         return settings
+
+    # ── Search history (shared by every device; kept beside the settings) ──
+    def _history_path(self) -> str:
+        return os.path.join(os.path.dirname(self.config.audit_db) or ".", "search-history.json")
+
+    def search_history(self) -> List[str]:
+        try:
+            with open(self._history_path(), encoding="utf-8") as f:
+                items = json.load(f)
+            items = [str(x) for x in items if isinstance(x, str) and x.strip()]
+        except FileNotFoundError:
+            items = []
+        except Exception as e:
+            logger.warning("search-history.json unreadable (%s)", e)
+            items = []
+        return items[: self.get_settings()["search_history_size"]]
+
+    def _save_history(self, items: List[str]) -> None:
+        path = self._history_path()
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False)
+        os.replace(path + ".tmp", path)
+
+    def add_search(self, query: str) -> List[str]:
+        """Most recent first; the same text (ignoring case and spacing) is moved to the top, not repeated."""
+        q = " ".join(str(query or "").split())[:200]
+        size = self.get_settings()["search_history_size"]
+        if not q or size <= 0:
+            return self.search_history()
+        items = [x for x in self.search_history() if x.casefold() != q.casefold()]
+        items = [q, *items][:size]
+        self._save_history(items)
+        return items
+
+    def remove_search(self, query: str) -> List[str]:
+        items = [x for x in self.search_history() if x.casefold() != str(query or "").casefold()]
+        self._save_history(items)
+        return items
+
+    def clear_search_history(self) -> List[str]:
+        self._save_history([])
+        return []
 
     def plex_info(self) -> dict:
         """Server identity for the connection pill and Settings (no secrets)."""

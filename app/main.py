@@ -277,6 +277,31 @@ async def queue_clear(request: Request):
     return {"ok": True, "removed": manager.arr_queue.clear_finished()}
 
 
+@app.get("/api/search-history")
+async def search_history(request: Request):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    return {"ok": True, "items": manager.search_history()}
+
+
+@app.post("/api/search-history")
+async def search_history_change(request: Request, payload: dict = Body(...)):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    action = payload.get("action", "add")
+    if action == "add":
+        items = manager.add_search(payload.get("query", ""))
+    elif action == "remove":
+        items = manager.remove_search(payload.get("query", ""))
+    elif action == "clear":
+        items = manager.clear_search_history()
+    else:
+        return JSONResponse({"ok": False, "error": "Unknown action."}, status_code=400)
+    return {"ok": True, "items": items}
+
+
 @app.get("/api/settings")
 async def get_settings(request: Request):
     guard = _require_auth_json(request)

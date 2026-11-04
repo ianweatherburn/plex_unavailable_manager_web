@@ -65,13 +65,20 @@
       </div>
       <div class="chips chips--sub" id="section-chips" aria-label="Library"></div>
 
+      <div class="search-wrap">
       <label class="search">
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
         <input id="search" type="search" placeholder="Search" aria-label="Search the library" autocomplete="off" enterkeyhint="search" />
+        <button type="button" class="search__clear search__history" id="search-history-btn" aria-label="Recent searches"
+          aria-haspopup="listbox" aria-expanded="false" title="Recent searches" hidden>
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/><path d="M12 8v4l3 2"/></svg>
+        </button>
         <button type="button" class="search__clear" id="search-clear" aria-label="Clear search" hidden>
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18"/><path d="M6 6l12 12"/></svg>
         </button>
       </label>
+      <div class="search-history" id="search-history" role="listbox" aria-label="Recent searches" hidden></div>
+      </div>
 
       <div id="poster-grid" class="poster-grid" aria-live="polite"></div>
       <div id="grid-sentinel" class="grid-sentinel"></div>
@@ -254,6 +261,13 @@
           <span class="muted">Starting position of the "Run in the background" switch on the review sheet. On: removals finish straight away and the Radarr/Sonarr refresh / re-download is queued and worked through one title at a time (follow it in Activity; it survives restarts). Off: the run waits for Radarr/Sonarr. Saved for every device.</span>
         </span>
         <input type="checkbox" id="bg-default" class="switch" />
+      </label>
+      <label class="setting" id="set-history-row">
+        <span class="setting__text">
+          <span class="setting__title">Search history</span>
+          <span class="muted">How many recent searches the history button on Search keeps (0 turns it off). Kept across app launches and shared by every device.</span>
+        </span>
+        <input type="number" id="history-size" class="num-input" min="0" max="100" step="1" inputmode="numeric" />
       </label>
       <div class="setting">
         <span class="setting__text">

@@ -36,7 +36,8 @@
     stream: null,
     streamJobId: null,
     autoMode: false,
-    settings: { redownload_default: true, refresh_after_removal: true, background_arr: true },  // app-wide, from /api/settings
+    settings: { redownload_default: true, refresh_after_removal: true, background_arr: true, search_history_size: 20 },
+    history: [],                          // recent searches, newest first (server-side)  // app-wide, from /api/settings
     progress: null,                        // {jobId, title, itemKey, cards: Map}
   };
 
@@ -172,13 +173,77 @@
   const searchClear = $("#search-clear");
   function onSearch(immediate = false) {
     searchClear.hidden = searchBox.value === "";
+    syncHistoryBtn();
     clearTimeout(searchTimer);
     const apply = () => { state.query = searchBox.value.trim(); state.queryKey = searchKey(state.query); renderGrid(); };
     immediate ? apply() : (searchTimer = setTimeout(apply, 150));
   }
   searchBox.addEventListener("input", () => onSearch());
   searchBox.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#search-history").hidden) { closeHistory(); return; }
     if (e.key === "Escape" && searchBox.value) { searchBox.value = ""; onSearch(true); }
+    if (e.key === "Enter" && searchBox.value.trim()) { rememberSearch(searchBox.value); searchBox.blur(); }
+  });
+
+  // ── Search history: the history button sits before the X (or at the right edge when there's no X).
+  // A search is remembered when you press Enter / Search, or open a title from its results.
+  const histBtn = $("#search-history-btn"), histBox = $("#search-history");
+  function syncHistoryBtn() {
+    histBtn.hidden = !(state.settings.search_history_size > 0 && state.history.length);
+    histBtn.style.marginRight = searchClear.hidden ? "-6px" : "0";   // right edge when there is no X
+  }
+  async function loadHistory() {
+    try { state.history = (await api("/api/search-history")).items || []; } catch (_) { state.history = []; }
+    syncHistoryBtn();
+  }
+  async function rememberSearch(q) {
+    q = String(q || "").trim();
+    if (!q || !(state.settings.search_history_size > 0)) return;
+    try { state.history = (await api("/api/search-history", { action: "add", query: q })).items || state.history; } catch (_) {}
+    syncHistoryBtn();
+  }
+  function renderHistory() {
+    histBox.innerHTML = state.history.map((q) => `<div class="search-history__row" role="option">
+        <button type="button" class="search-history__item" data-hq="${esc(q)}">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/><path d="M12 8v4l3 2"/></svg>
+          <span>${esc(q)}</span></button>
+        <button type="button" class="search-history__del" data-hdel="${esc(q)}" aria-label="Remove ${esc(q)} from history">×</button></div>`).join("")
+      + `<button type="button" class="search-history__clear" id="history-clear">Clear history</button>`;
+  }
+  function openHistory() {
+    if (!state.history.length) return;
+    renderHistory();
+    histBox.hidden = false;
+    histBtn.setAttribute("aria-expanded", "true");
+  }
+  function closeHistory() {
+    histBox.hidden = true;
+    histBtn.setAttribute("aria-expanded", "false");
+  }
+  histBtn.addEventListener("click", (e) => {
+    e.preventDefault();
+    histBox.hidden ? openHistory() : closeHistory();
+  });
+  histBox.addEventListener("click", async (e) => {
+    const pick = e.target.closest("[data-hq]"), del = e.target.closest("[data-hdel]");
+    if (e.target.id === "history-clear") {
+      try { state.history = (await api("/api/search-history", { action: "clear" })).items; } catch (err) { toast(err.message, true); }
+      closeHistory(); syncHistoryBtn(); return;
+    }
+    if (del) {
+      try { state.history = (await api("/api/search-history", { action: "remove", query: del.dataset.hdel })).items; } catch (_) {}
+      if (state.history.length) renderHistory(); else closeHistory();
+      syncHistoryBtn(); return;
+    }
+    if (pick) {
+      searchBox.value = pick.dataset.hq;
+      closeHistory();
+      onSearch(true);
+      rememberSearch(pick.dataset.hq);
+    }
+  });
+  document.addEventListener("click", (e) => {
+    if (!histBox.hidden && !e.target.closest(".search-wrap")) closeHistory();
   });
   searchClear.addEventListener("click", () => {
     searchBox.value = "";
@@ -267,7 +332,9 @@
   }
   $("#poster-grid").addEventListener("click", (e) => {
     const card = e.target.closest(".poster-card");
-    if (card) location.hash = `#item/${card.dataset.key}`;
+    if (!card) return;
+    if (searchBox.value.trim()) rememberSearch(searchBox.value);
+    location.hash = `#item/${card.dataset.key}`;
   });
   new IntersectionObserver((entries) => {
     if (entries.some((e) => e.isIntersecting) && state.rendered < state.filtered.length) renderMore();
@@ -1692,7 +1759,18 @@
     $("#set-redownload-row").hidden = searchMode === "off";
     $("#refresh-default").checked = state.settings.refresh_after_removal;
     $("#bg-default").checked = state.settings.background_arr;
+    $("#history-size").value = state.settings.search_history_size;
+    syncHistoryBtn();
   }
+  $("#history-size").addEventListener("change", async (e) => {
+    const n = Math.max(0, Math.min(100, Math.round(Number(e.target.value) || 0)));
+    e.target.value = n;
+    try {
+      state.settings = (await api("/api/settings", { search_history_size: n })).settings;
+      await loadHistory();
+      toast(n ? `Search history keeps the last ${plural(n, "search", "searches")}.` : "Search history is off.");
+    } catch (err) { toast(err.message, true); }
+  });
   $("#bg-default").addEventListener("change", async (e) => {
     const value = e.target.checked;
     try {
@@ -1777,4 +1855,5 @@
   route();
   refreshStatus();
   loadSettings();
+  loadHistory();
 })();

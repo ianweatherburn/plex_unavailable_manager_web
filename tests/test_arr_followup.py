@@ -130,10 +130,10 @@ def test_settings_persist_and_validate(monkeypatch, tmp_path):
     import json
     import pytest
     m, _ = _manager(monkeypatch, tmp_path, _gone)
-    assert m.get_settings() == {"redownload_default": True, "refresh_after_removal": True, "background_arr": True}
+    assert m.get_settings() == {"redownload_default": True, "refresh_after_removal": True, "background_arr": True, "search_history_size": 20}
     assert m.update_settings({"redownload_default": False, "unknown": 1}) == {"redownload_default": False,
                                                                               "refresh_after_removal": True,
-                                                                              "background_arr": True}
+                                                                              "background_arr": True, "search_history_size": 20}
     assert json.loads((tmp_path / "settings.json").read_text())["redownload_default"] is False
     from core.config import Config
     from app.job_manager import JobManager
@@ -141,7 +141,7 @@ def test_settings_persist_and_validate(monkeypatch, tmp_path):
     with pytest.raises(ValueError):
         m.update_settings({"redownload_default": "no"})
     (tmp_path / "settings.json").write_text("{broken")
-    assert m.get_settings() == {"redownload_default": True, "refresh_after_removal": True, "background_arr": True}   # unreadable -> defaults
+    assert m.get_settings() == {"redownload_default": True, "refresh_after_removal": True, "background_arr": True, "search_history_size": 20}   # unreadable -> defaults
 
 
 def test_two_versions_of_one_movie_one_arr_request(monkeypatch, tmp_path):
