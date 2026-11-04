@@ -462,3 +462,27 @@ a:hover { color: var(--accent-hi); }
 .prog-arr--active .step__dot { border-color: var(--accent); }
 .prog-arr--done .step__dot { background: var(--ok); border-color: var(--ok); }
 .prog-arr--error .step__dot { background: var(--bad); border-color: var(--bad); }
+
+/* Radarr/Sonarr queue */
+.nav-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px;
+  margin-left: 6px; border-radius: 9px; background: var(--accent); color: #1a1a1a; font-size: 11px; font-weight: 700; vertical-align: 1px; }
+.nav-badge[hidden] { display: none; }
+.tabbar__link { position: relative; }
+.tabbar__link .nav-badge { position: absolute; top: 4px; left: calc(50% + 6px); margin: 0; }
+.queue { margin-bottom: 14px; }
+.queue[hidden] { display: none; }
+.queue__head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
+.queue__head .link-btn { margin-left: auto; font-size: 13px; }
+.queue__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.qrow { display: flex; gap: 10px; align-items: flex-start; }
+.qrow__pill { flex-shrink: 0; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 9px; background: var(--line); color: var(--muted); margin-top: 2px; }
+.qrow--running .qrow__pill { background: var(--accent); color: #1a1a1a; }
+.qrow--done .qrow__pill { background: var(--ok-soft, #183a25); color: var(--ok); }
+.qrow--failed .qrow__pill { background: var(--bad-soft); color: var(--bad-text); }
+.qrow__text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.qrow__title { font-weight: 600; }
+.qrow__note { color: var(--muted); }
+.qrow__acts { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
+.qrow__acts .link-btn { min-height: 28px; font-size: 13px; }
+.qrow__log { max-height: 200px; overflow: auto; font-size: 11px; background: var(--bg); padding: 8px; border-radius: 8px; white-space: pre-wrap; margin: 6px 0 0; }
+.setting.is-off { opacity: .55; }

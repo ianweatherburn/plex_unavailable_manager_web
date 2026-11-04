@@ -38,7 +38,7 @@
     </a>
     <a href="#library" class="topnav__link" data-nav="library">Search</a>
     <a href="#health" class="topnav__link" data-nav="health">Health</a>
-    <a href="#activity" class="topnav__link" data-nav="activity">Activity</a>
+    <a href="#activity" class="topnav__link" data-nav="activity">Activity<span class="nav-badge" data-queue-badge hidden></span></a>
     <a href="#settings" class="topnav__link" data-nav="settings">Settings</a>
     <span class="topnav__spacer"></span>
     <button id="conn-pill" type="button" class="pill {{ 'pill--ok' if connected else 'pill--bad' }}"
@@ -207,6 +207,14 @@
         <svg class="ico" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v5h-5"/></svg>
         <span id="act-ptr-text">Pull to refresh</span>
       </div>
+      <div class="card queue" id="queue-card" hidden>
+        <div class="queue__head">
+          <strong>Radarr/Sonarr queue</strong>
+          <span class="muted small" id="queue-count"></span>
+          <button type="button" class="link-btn" id="btn-queue-clear" hidden>Clear finished</button>
+        </div>
+        <ul class="queue__list" id="queue-list"></ul>
+      </div>
       <div class="chips" id="act-filters">
         <button type="button" class="chip is-on" data-filter="all">All</button>
         <button type="button" class="chip" data-filter="removed">Removals</button>
@@ -239,6 +247,13 @@
           <span class="muted">Starting position of the "Refresh Radarr/Sonarr" switch on the review sheet: after a real removal, refresh the movie in Radarr or the show in Sonarr (once per title) so they know the file is gone. Re-download always refreshes first. Saved for every device.</span>
         </span>
         <input type="checkbox" id="refresh-default" class="switch" />
+      </label>
+      <label class="setting" id="set-bg-row">
+        <span class="setting__text">
+          <span class="setting__title">Run Radarr/Sonarr in the background</span>
+          <span class="muted">Starting position of the "Run in the background" switch on the review sheet. On: removals finish straight away and the Radarr/Sonarr refresh / re-download is queued and worked through one title at a time (follow it in Activity; it survives restarts). Off: the run waits for Radarr/Sonarr. Saved for every device.</span>
+        </span>
+        <input type="checkbox" id="bg-default" class="switch" />
       </label>
       <div class="setting">
         <span class="setting__text">
@@ -276,7 +291,7 @@
     <a href="#health" class="tabbar__link" data-nav="health">
       <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg>Health</a>
     <a href="#activity" class="tabbar__link" data-nav="activity">
-      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Activity</a>
+      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Activity<span class="nav-badge" data-queue-badge hidden></span></a>
     <a href="#settings" class="tabbar__link" data-nav="settings">
       <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10"/><path d="M18 7h2"/><circle cx="16" cy="7" r="2"/><path d="M4 17h4"/><path d="M12 17h8"/><circle cx="10" cy="17" r="2"/></svg>Settings</a>
   </nav>
@@ -305,6 +320,13 @@
           <span class="muted" id="rv-redownload-sub"></span>
         </span>
         <input type="checkbox" id="rv-redownload" class="switch" />
+      </label>
+      <label class="setting setting--card" id="rv-bg-row">
+        <span class="setting__text">
+          <span class="setting__title">Run in the background</span>
+          <span class="muted" id="rv-bg-sub">Finish now; Radarr/Sonarr work is queued (see Activity)</span>
+        </span>
+        <input type="checkbox" id="rv-bg" class="switch" />
       </label>
       <label class="ack" id="rv-ack-row" hidden>
         <input type="checkbox" id="rv-ack" />
@@ -339,6 +361,13 @@
           <span class="muted">Refresh, monitor, then search · once at the end</span>
         </span>
         <input type="checkbox" id="bk-redownload" class="switch" />
+      </label>
+      <label class="setting setting--card" id="bk-bg-row">
+        <span class="setting__text">
+          <span class="setting__title">Run in the background</span>
+          <span class="muted" id="bk-bg-sub">Finish now; Radarr/Sonarr work is queued (see Activity)</span>
+        </span>
+        <input type="checkbox" id="bk-bg" class="switch" />
       </label>
       <label class="ack" id="bk-ack-row" hidden>
         <input type="checkbox" id="bk-ack" />

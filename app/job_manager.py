@@ -227,6 +227,8 @@ class JobManager:
         except Exception as e:
             self.safety_error = str(e)
         self._guarded: Optional[PlexClient] = None
+        from app.arr_queue import ArrQueue
+        self.arr_queue = ArrQueue(os.path.join(os.path.dirname(config.audit_db) or ".", "arr-queue.db"))
 
         # Concurrency guard
         self._active_job: Optional[Job] = None
@@ -367,7 +369,8 @@ class JobManager:
     def _settings_defaults(self) -> dict:
         # refresh_after_removal starts from REFRESH_ARR_AFTER_PURGE (default true); the Settings page
         # then overrides it for every device.
-        return {**self.SETTINGS_DEFAULTS, "refresh_after_removal": bool(self.config.refresh_arr_after_purge)}
+        return {**self.SETTINGS_DEFAULTS, "refresh_after_removal": bool(self.config.refresh_arr_after_purge),
+                "background_arr": True}
 
     def get_settings(self) -> dict:
         defaults = self._settings_defaults()
@@ -756,14 +759,17 @@ class JobManager:
         # Per-run "Refresh Radarr/Sonarr" switch; missing = the Settings default.
         refresh = (self.get_settings()["refresh_after_removal"] if payload.get("refresh") is None
                    else bool(payload.get("refresh")))
+        # Per-run "Run in the background" switch; missing = the Settings default.
+        background = (self.get_settings()["background_arr"] if payload.get("background") is None
+                      else bool(payload.get("background")))
 
         job = self.new_job("remove")
         self._active_job = job
-        asyncio.ensure_future(self._run_remove(job, req, dry_run, redownload, refresh))
+        asyncio.ensure_future(self._run_remove(job, req, dry_run, redownload, refresh, background))
         return {"ok": True, "job_id": job.id, "count": len(selections), "dry_run": dry_run}
 
     async def _run_remove(self, job: "Job", req: BatchRequest, dry_run: bool, redownload: bool,
-                          refresh: Optional[bool] = None) -> None:
+                          refresh: Optional[bool] = None, background: bool = False) -> None:
         if refresh is None:
             refresh = self.get_settings()["refresh_after_removal"]
         try:
@@ -792,13 +798,17 @@ class JobManager:
             # they see the file is gone, as the TUI did. The "Re-download" switch only decides whether
             # they are also asked to monitor and search for a replacement.
             if removed and not dry_run and (redownload or refresh):
-                arr_note = await self._arr_followup(job, result.batch_id, removed, redownload)
+                if background:
+                    arr_note = await self._arr_enqueue(job, result.batch_id, removed, redownload)
+                else:
+                    arr_note = await self._arr_followup(job, result.batch_id, removed, redownload)
             elif removed and not dry_run:
                 job.log(f"[ARR] Refresh and re-download both switched off; "
                         f"{self._arr_names(removed)} not contacted.")
             elif dry_run and result.removed and (redownload or refresh):
                 what = "rescan and search" if redownload else "rescan"
-                arr_note = f"Would ask {self._arr_names(result.removed)} to {what}."
+                arr_note = (f"Would {'queue' if background else 'ask'} {self._arr_names(result.removed)} to {what}"
+                            + (" in the background." if background else "."))
                 for o in result.removed:
                     job._record("step", {"key": f"{o.selection.rating_key}:{o.selection.media_id}",
                                          "step": "arr", "state": "done",
@@ -884,13 +894,16 @@ class JobManager:
         # Per-run "Refresh Radarr/Sonarr" switch; missing = the Settings default.
         refresh = (self.get_settings()["refresh_after_removal"] if payload.get("refresh") is None
                    else bool(payload.get("refresh")))
+        # Per-run "Run in the background" switch; missing = the Settings default.
+        background = (self.get_settings()["background_arr"] if payload.get("background") is None
+                      else bool(payload.get("background")))
         job = self.new_job("bulk")
         self._active_job = job
-        asyncio.ensure_future(self._run_bulk(job, rows, dry_run, redownload, mode, refresh))
+        asyncio.ensure_future(self._run_bulk(job, rows, dry_run, redownload, mode, refresh, background))
         return {"ok": True, "job_id": job.id, "titles": len(rows), "dry_run": dry_run, "mode": mode}
 
     async def _run_bulk(self, job: "Job", rows: List[dict], dry_run: bool, redownload: bool,
-                        mode: str = "good", refresh: Optional[bool] = None) -> None:
+                        mode: str = "good", refresh: Optional[bool] = None, background: bool = False) -> None:
         if refresh is None:
             refresh = self.get_settings()["refresh_after_removal"]
         total = len(rows)
@@ -984,7 +997,10 @@ class JobManager:
             if all_removed and not dry_run and (redownload or refresh):
                 job._record("bulk_progress", {**tally, "index": tally["done"], "title": "", "library": "",
                                               "phase": "arr", "arr_name": self._arr_names(all_removed)})
-                arr_note = await self._arr_followup(job, last_batch or "bulk", all_removed, redownload)
+                if background:
+                    arr_note = await self._arr_enqueue(job, last_batch or "bulk", all_removed, redownload)
+                else:
+                    arr_note = await self._arr_followup(job, last_batch or "bulk", all_removed, redownload)
             if stop_reason:
                 job.log(f"[WARN] Bulk fix stopped: {stop_reason}")
             await job.emit("bulk_summary", {**tally, "dry_run": dry_run, "stopped": stop_reason, "arr": arr_note})
@@ -1024,20 +1040,9 @@ class JobManager:
                     f"matching Sonarr by title only.")
             return _ArrTarget(it.grandparent_title or it.title, None, [])
 
-    async def _arr_followup(self, job: "Job", batch_id: str, removed: list, redownload: bool) -> str:
-        """Rescan (and optionally monitor + search) in Radarr/Sonarr for what was removed.
-
-        Reuses the v2 ARR flow unchanged. The title/year/TMDb details it needs come from the Plex
-        read taken just BEFORE removal (see _arr_target), because removing an item's last file
-        makes Plex drop the item, so it can no longer be fetched afterwards. Failures are logged
-        and audited, never raised.
-        """
-        keys = [f"{o.selection.rating_key}:{o.selection.media_id}" for o in removed]
-        verb = "refresh and re-download" if redownload else "refresh"
-        for o in removed:
-            job._record("step", {"key": f"{o.selection.rating_key}:{o.selection.media_id}", "step": "arr",
-                                 "state": "active", "text": f"Asking {self._arr_of(o.item)} to {verb}"})
-
+    async def _arr_collect(self, job: "Job", removed: list):
+        """Per title: (Radarr/Sonarr target built from the pre-removal read, library), plus the seasons and
+        episodes removed. Keyed by the movie's or the show's rating key: one request per title."""
         affected: Dict[Any, tuple] = {}
         seasons: Dict[Any, set] = {}
         episodes: Dict[Any, set] = {}
@@ -1050,32 +1055,59 @@ class JobManager:
                 seasons.setdefault(top_key, set()).add(int(it.parent_index))
                 if it.index is not None:
                     episodes.setdefault(top_key, set()).add((int(it.parent_index), int(it.index)))
+        return affected, seasons, episodes
 
+    def _arr_lock_get(self) -> asyncio.Lock:
+        # Radarr/Sonarr helpers keep per-batch state on the manager (_rescan_commands, purged_items),
+        # so only one follow-up (in a run, or from the background queue) may run at a time.
+        if getattr(self, "_arr_lock", None) is None:
+            self._arr_lock = asyncio.Lock()
+        return self._arr_lock
+
+    async def _arr_core(self, job: "Job", affected: Dict, seasons: Dict, episodes: Dict, redownload: bool):
+        """Refresh (and with redownload: monitor + search) the given titles. Returns (note template with
+        "{arr}", state "done" | "error"). Never raises."""
         note = "{arr}: nothing matched"
-        try:
-            if affected:
-                debounce = self.config.arr_rescan_debounce
-                if debounce > 0:
-                    job.log(f"[ARR] Waiting {debounce}s before rescan (debounce)...")
-                    await asyncio.sleep(debounce)
-                await self._refresh_arr_items(job, affected)
-                if not self._rescan_commands:
-                    note = ("{arr} has no matching entry, so nothing was refreshed" + (" or re-downloaded" if redownload else "")
-                            + ". Add it there, or check LIBRARY_MAPPINGS and the API keys")
-                else:
-                    note = "Refreshed in {arr}" + ("" if redownload else " (no re-download requested)")
-                if redownload and self._rescan_commands:
-                    self.purged_items = {}
-                    for key, (obj, lib) in affected.items():
-                        await self._track_purged_item_for_search(job, obj, lib, key, seasons, episodes)
-                    if self.pending_arr_count():
-                        await self._search_arr(job)
-                        note = "{arr} searching for replacements"
-            state = "done"
-        except Exception as e:
-            logger.exception("arr follow-up failed")
-            job.log(f"[ERROR] {self._arr_names(removed)} step failed: {e}")
-            note, state = "{arr} step failed: " + str(e), "error"
+        async with self._arr_lock_get():
+            try:
+                if affected:
+                    debounce = self.config.arr_rescan_debounce
+                    if debounce > 0:
+                        job.log(f"[ARR] Waiting {debounce}s before rescan (debounce)...")
+                        await asyncio.sleep(debounce)
+                    await self._refresh_arr_items(job, affected)
+                    if not self._rescan_commands:
+                        note = ("{arr} has no matching entry, so nothing was refreshed" + (" or re-downloaded" if redownload else "")
+                                + ". Add it there, or check LIBRARY_MAPPINGS and the API keys")
+                    else:
+                        note = "Refreshed in {arr}" + ("" if redownload else " (no re-download requested)")
+                    if redownload and self._rescan_commands:
+                        self.purged_items = {}
+                        for key, (obj, lib) in affected.items():
+                            await self._track_purged_item_for_search(job, obj, lib, key, seasons, episodes)
+                        if self.pending_arr_count():
+                            await self._search_arr(job)
+                            note = "{arr} searching for replacements"
+                return note, "done"
+            except Exception as e:
+                logger.exception("arr follow-up failed")
+                job.log(f"[ERROR] Radarr/Sonarr step failed: {e}")
+                return "{arr} step failed: " + str(e), "error"
+
+    async def _arr_followup(self, job: "Job", batch_id: str, removed: list, redownload: bool) -> str:
+        """Rescan (and optionally monitor + search) in Radarr/Sonarr for what was removed, inside the run.
+
+        Reuses the v2 ARR flow unchanged. The title/year/TMDb details it needs come from the Plex
+        read taken just BEFORE removal (see _arr_target), because removing an item's last file
+        makes Plex drop the item, so it can no longer be fetched afterwards. Failures are logged
+        and audited, never raised.
+        """
+        verb = "refresh and re-download" if redownload else "refresh"
+        for o in removed:
+            job._record("step", {"key": f"{o.selection.rating_key}:{o.selection.media_id}", "step": "arr",
+                                 "state": "active", "text": f"Asking {self._arr_of(o.item)} to {verb}"})
+        affected, seasons, episodes = await self._arr_collect(job, removed)
+        note, state = await self._arr_core(job, affected, seasons, episodes, redownload)
 
         # note is a template: "{arr}" becomes Radarr (movies) or Sonarr (shows) for each title.
         arr_by_top: Dict[Any, str] = {}
@@ -1088,21 +1120,126 @@ class JobManager:
                                          item_title=getattr(obj, "title", str(key)), rating_key=int(key),
                                          arr_action=fill(arr_by_top.get(key, "Radarr/Sonarr")),
                                          plex_result="arr follow-up"))
+        self._arr_steps(job, removed, lambda it: fill(self._arr_of(it)), state,
+                        lambda it: f"Covered by the same {self._arr_of(it)} request")
+        return fill(self._arr_names(removed))
+
+    def _arr_steps(self, job: "Job", removed: list, first_text, state: str, other_text) -> None:
         # One request per title: the first removed file of each title carries the result, the others
         # say they were covered by it (several missing versions of one movie = one Radarr request).
-        first_of: Dict[Any, str] = {}
+        seen = set()
         for o in removed:
             it = o.item
             top = it.grandparent_rating_key if it.type == "episode" else it.rating_key
             k = f"{o.selection.rating_key}:{o.selection.media_id}"
-            mine = fill(self._arr_of(it))
-            if top not in first_of:
-                first_of[top] = k
-                text = mine
-            else:
-                text = f"Covered by the same {self._arr_of(it)} request"
+            text = first_text(it) if top not in seen else other_text(it)
+            seen.add(top)
             job._record("step", {"key": k, "step": "arr", "state": state, "text": text})
-        return fill(self._arr_names(removed))
+
+    # ── Background queue for Radarr/Sonarr (refresh / re-download) ───
+
+    async def _arr_enqueue(self, job: "Job", batch_id: str, removed: list, redownload: bool) -> str:
+        """Hand the Radarr/Sonarr follow-up for these removals to the background queue (one task per
+        title; a title already waiting is merged). The run finishes without waiting for it."""
+        affected, seasons, episodes = await self._arr_collect(job, removed)
+        kinds = {}
+        files = {}
+        for o in removed:
+            it = o.item
+            top = it.grandparent_rating_key if it.type == "episode" else it.rating_key
+            kinds[top] = "show" if it.type == "episode" else "movie"
+            files[top] = files.get(top, 0) + 1
+        ahead_by_top: Dict[Any, int] = {}
+        for top, (target, lib) in affected.items():
+            arr = "Sonarr" if kinds[top] == "show" else "Radarr"
+            tid, merged = self.arr_queue.enqueue(
+                library=lib, top_key=int(top), kind=kinds[top], title=getattr(target, "title", str(top)), arr=arr,
+                redownload=redownload,
+                target={"title": target.title, "year": getattr(target, "year", None),
+                        "files": [p.file for m in target.media for p in m.parts]},
+                seasons=sorted(seasons.get(top, set())), episodes=sorted(episodes.get(top, set())),
+                files=files.get(top, 0), batch_id=batch_id)
+            ahead_by_top[top] = self.arr_queue.ahead_of(tid)
+            job.log(f"[QUEUE] {target.title} ({lib}): {'added to the waiting' if merged else 'queued'} "
+                    f"{arr} task #{tid} ({'refresh and re-download' if redownload else 'refresh'}).")
+            self.audit.record(AuditEntry(batch_id=batch_id, dry_run=False, actor="web", library=lib,
+                                         item_title=target.title, rating_key=int(top),
+                                         arr_action=f"queued for {arr} (task {tid})", plex_result="arr follow-up queued"))
+        self._queue_wake()
+        what = "refresh and re-download" if redownload else "refresh"
+
+        def first(it):
+            top = it.grandparent_rating_key if it.type == "episode" else it.rating_key
+            n = ahead_by_top.get(top, 0)
+            return f"Queued for {self._arr_of(it)} ({what}){f' · {n} ahead' if n else ''}"
+        self._arr_steps(job, removed, first, "done", lambda it: f"Covered by the same queued {self._arr_of(it)} task")
+        n = max(ahead_by_top.values()) if ahead_by_top else 0
+        return (f"Queued for {self._arr_names(removed)} ({what}) · runs in the background"
+                + (f", {n} ahead" if n else "") + ". Follow it in Activity.")
+
+    def _queue_wake(self) -> None:
+        ev = getattr(self, "_queue_event", None)
+        if ev is not None:
+            ev.set()
+
+    def start_arr_queue(self) -> None:
+        """Called once at startup (on the event loop)."""
+        if getattr(self, "_queue_task", None) is not None:
+            return
+        n = self.arr_queue.requeue_interrupted()
+        if n:
+            logger.info("Radarr/Sonarr queue: %d task(s) interrupted by a restart, queued again", n)
+        self._queue_event = asyncio.Event()
+        self._queue_task = asyncio.ensure_future(self._queue_worker())
+        self._queue_event.set()
+
+    async def _queue_worker(self) -> None:
+        while True:
+            try:
+                try:
+                    await asyncio.wait_for(self._queue_event.wait(), timeout=15)
+                except asyncio.TimeoutError:
+                    pass
+                self._queue_event.clear()
+                tasks = self.arr_queue.claim()
+                if not tasks:
+                    continue
+                for redownload in (False, True):           # refresh-only titles first, then re-downloads
+                    group = [t for t in tasks if t["redownload"] == redownload]
+                    if group:
+                        await self._run_queue_group(group, redownload)
+                self._queue_event.set()                     # look again straight away
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - the worker must never die
+                logger.exception("Radarr/Sonarr queue worker error")
+                await asyncio.sleep(5)
+
+    async def _run_queue_group(self, tasks: List[dict], redownload: bool) -> None:
+        job = Job("queue-" + "-".join(str(t["id"]) for t in tasks), "arr_queue")
+        affected, seasons, episodes = {}, {}, {}
+        for t in tasks:
+            tg = t["target"] or {}
+            target = _ArrTarget(tg.get("title") or t["title"], tg.get("year"),
+                                [_ArrMedia([_ArrPart(f) for f in tg.get("files") or []])] if tg.get("files") else [])
+            affected[t["top_key"]] = (target, t["library"])
+            if t["seasons"]:
+                seasons[t["top_key"]] = set(t["seasons"])
+            if t["episodes"]:
+                episodes[t["top_key"]] = {tuple(e) for e in t["episodes"]}
+        job.log(f"[QUEUE] Running {len(tasks)} task(s): " + ", ".join(f"#{t['id']} {t['title']}" for t in tasks))
+        note, state = await self._arr_core(job, affected, seasons, episodes, redownload)
+        log = "\n".join(e["data"] for e in list(job._logs) if isinstance(e.get("data"), str))
+        for t in tasks:
+            text = note.replace("{arr}", t["arr"] or "Radarr/Sonarr")
+            self.arr_queue.finish(t["id"], "done" if state == "done" else "failed", text, log)
+            self.audit.record(AuditEntry(batch_id=t.get("batch_id") or job.id, dry_run=False, actor="queue",
+                                         library=t["library"], item_title=t["title"], rating_key=int(t["top_key"]),
+                                         arr_action=text, plex_result="arr follow-up (background)"))
+        job.done = True
+
+    def queue_list(self) -> dict:
+        return {"tasks": self.arr_queue.list(), "counts": self.arr_queue.counts()}
 
     # ── Job lifecycle ─────────────────────────────────────────────────
 

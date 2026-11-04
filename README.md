@@ -336,3 +336,20 @@ unusually large share of one store's links look missing (an outage or a wrong UR
 need an extra confirmation. Check a new store with real links from your library:
 
     docker exec plex-unavailable-manager python -m core.safety.diag_stores
+
+### Background Radarr/Sonarr queue
+
+Removals (link + Plex record) always happen straight away in the run you confirm. The Radarr/Sonarr
+step (refresh, and with re-download: monitor + search) is the slow part; with **Run in the
+background** on (review and bulk sheets; default from Settings → "Run Radarr/Sonarr in the
+background", on out of the box) the run finishes immediately and that step is queued instead.
+
+- One task per title (movie, or show in one library); a title already waiting is merged, so several
+  runs on one show become one Sonarr refresh.
+- A worker inside the app works through the queue (refresh-only titles first, then re-downloads);
+  the queue is stored in `/config/arr-queue.db` and survives restarts (an interrupted task is queued
+  again).
+- Activity shows the queue (waiting / running / done / failed) with Cancel, Retry, the log of each
+  task, and "Clear finished"; the Activity tab shows a badge while work is waiting or running.
+- With the switch off, the run waits for Radarr/Sonarr as before.
+

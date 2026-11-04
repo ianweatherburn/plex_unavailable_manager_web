@@ -61,6 +61,11 @@ for _line in config.startup_summary(__version__):
 manager = JobManager(config)
 
 app = FastAPI(title="Plex Unavailable Manager", docs_url=None, redoc_url=None)
+
+
+@app.on_event("startup")
+async def _start_queue():
+    manager.start_arr_queue()      # background Radarr/Sonarr worker (resumes tasks left by a restart)
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 templates = Jinja2Templates(directory=BASE_DIR / "templates")
 
@@ -163,6 +168,7 @@ async def status(request: Request):
         "connected": manager.connected,
         "connection_error": manager.connection_error,
         "busy": manager.is_busy(),
+        "queue": manager.arr_queue.summary(),
         "job": manager.latest_job_info(),
         "safety": manager.safety_status(),
         "plex": manager.plex_info(),
@@ -229,6 +235,46 @@ async def stores(request: Request):
     if guard:
         return guard
     return {"ok": True, "stores": await asyncio.to_thread(manager.stores_status)}
+
+
+@app.get("/api/queue")
+async def queue(request: Request):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    return {"ok": True, **manager.queue_list()}
+
+
+@app.get("/api/queue/{task_id}/log")
+async def queue_log(task_id: int, request: Request):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    return {"ok": True, "log": manager.arr_queue.log_of(task_id)}
+
+
+@app.post("/api/queue/{task_id}/{action}")
+async def queue_action(task_id: int, action: str, request: Request):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    if action == "retry":
+        ok = manager.arr_queue.retry(task_id)
+        manager._queue_wake()
+    elif action == "cancel":
+        ok = manager.arr_queue.cancel(task_id)
+    else:
+        return JSONResponse({"ok": False, "error": "Unknown action."}, status_code=400)
+    return JSONResponse({"ok": ok, **({} if ok else {"error": "That task can't be changed now."})},
+                        status_code=200 if ok else 409)
+
+
+@app.post("/api/queue/clear")
+async def queue_clear(request: Request):
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    return {"ok": True, "removed": manager.arr_queue.clear_finished()}
 
 
 @app.get("/api/settings")

@@ -73,7 +73,7 @@ def test_episode_whose_show_is_gone_falls_back_to_title(monkeypatch, tmp_path):
     assert note == "Refreshed in Sonarr (no re-download requested)"
 
 
-def _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload, refresh=None):
+def _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload, refresh=None, background=False):
     import time
     from app.job_manager import Job
     from core.safety.executor import BatchRequest, Selection
@@ -97,12 +97,17 @@ def _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload, 
         return "arr ran"
 
     monkeypatch.setattr(m, "_arr_followup", followup)
+
+    async def enqueue(*a, **k):
+        called.append(("queued",) + a)
+        return "queued"
+    monkeypatch.setattr(m, "_arr_enqueue", enqueue)
     req = BatchRequest([Selection(7, 72)], confirmed=True)
 
     async def run():
         job = Job("j", "remove")
         t0 = time.monotonic()
-        await m._run_remove(job, req, dry_run=False, redownload=redownload, refresh=refresh)
+        await m._run_remove(job, req, dry_run=False, redownload=redownload, refresh=refresh, background=background)
         return time.monotonic() - t0
 
     return asyncio.run(run()), called, fake_plex
@@ -125,9 +130,10 @@ def test_settings_persist_and_validate(monkeypatch, tmp_path):
     import json
     import pytest
     m, _ = _manager(monkeypatch, tmp_path, _gone)
-    assert m.get_settings() == {"redownload_default": True, "refresh_after_removal": True}
+    assert m.get_settings() == {"redownload_default": True, "refresh_after_removal": True, "background_arr": True}
     assert m.update_settings({"redownload_default": False, "unknown": 1}) == {"redownload_default": False,
-                                                                              "refresh_after_removal": True}
+                                                                              "refresh_after_removal": True,
+                                                                              "background_arr": True}
     assert json.loads((tmp_path / "settings.json").read_text())["redownload_default"] is False
     from core.config import Config
     from app.job_manager import JobManager
@@ -135,7 +141,7 @@ def test_settings_persist_and_validate(monkeypatch, tmp_path):
     with pytest.raises(ValueError):
         m.update_settings({"redownload_default": "no"})
     (tmp_path / "settings.json").write_text("{broken")
-    assert m.get_settings() == {"redownload_default": True, "refresh_after_removal": True}   # unreadable -> defaults
+    assert m.get_settings() == {"redownload_default": True, "refresh_after_removal": True, "background_arr": True}   # unreadable -> defaults
 
 
 def test_two_versions_of_one_movie_one_arr_request(monkeypatch, tmp_path):
@@ -218,3 +224,9 @@ def test_per_run_refresh_on_despite_setting_off(monkeypatch, tmp_path, fake_plex
     (tmp_path / "settings.json").write_text(json.dumps({"refresh_after_removal": False}))
     _, called, _ = _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload=False, refresh=True)
     assert len(called) == 1 and called[0][3] is False
+
+
+def test_background_run_queues_instead_of_waiting(monkeypatch, tmp_path, fake_plex, plex_client, lib):
+    _, called, plex = _run_remove(monkeypatch, tmp_path, fake_plex, plex_client, lib, redownload=True, background=True)
+    assert len(called) == 1 and called[0][0] == "queued"
+    assert plex.deletes == [("DELETE", "/library/metadata/7/media/72")]

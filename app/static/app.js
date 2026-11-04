@@ -36,7 +36,7 @@
     stream: null,
     streamJobId: null,
     autoMode: false,
-    settings: { redownload_default: true, refresh_after_removal: true },  // app-wide, from /api/settings
+    settings: { redownload_default: true, refresh_after_removal: true, background_arr: true },  // app-wide, from /api/settings
     progress: null,                        // {jobId, title, itemKey, cards: Map}
   };
 
@@ -107,7 +107,7 @@
     } else if (view === "health") {
       show("health"); loadHealth();
     } else if (view === "activity") {
-      show("activity"); loadActivity();
+      show("activity"); loadActivity(); loadQueue();
     } else if (view === "settings") {
       show("settings"); renderSettings();
     } else {
@@ -639,6 +639,12 @@
     if (locked) { rf.dataset.user = rf.dataset.user ?? String(rf.checked); rf.checked = true; }
     else if (rf.dataset.user !== undefined) { rf.checked = rf.dataset.user === "true"; delete rf.dataset.user; }
     rf.disabled = locked;
+    // Background only matters when Radarr/Sonarr will be contacted at all.
+    const anyArr = rf.checked || (!$(`#${pre}-redownload-row`).hidden && rd.checked);
+    $(`#${pre}-bg`).disabled = !anyArr;
+    $(`#${pre}-bg-row`).classList.toggle("is-off", !anyArr);
+    $(`#${pre}-bg-sub`).textContent = anyArr
+      ? `Finish now; the ${name} step is queued and runs on its own (see Activity)` : `Nothing to queue: ${name} won't be contacted`;
     $(`#${pre}-refresh-title`).textContent = `Refresh ${name}`;
     $(`#${pre}-refresh-sub`).textContent = locked ? "Part of re-downloading"
       : `Tell ${name} the file is gone (once per title, after removal)`;
@@ -647,11 +653,13 @@
     const rf = $(`#${pre}-refresh`);
     delete rf.dataset.user;
     rf.checked = !!state.settings.refresh_after_removal;
+    $(`#${pre}-bg`).checked = !!state.settings.background_arr;
     syncRefresh(pre, name);
   }
   $("#rv-redownload").addEventListener("change", () => syncRefresh("rv", arrName()));
   $("#bk-redownload").addEventListener("change", () => syncRefresh("bk", $("#bk-refresh").dataset.arr || "Radarr/Sonarr"));
-  $("#rv-refresh").addEventListener("change", (e) => { if (!e.target.disabled) delete e.target.dataset.user; });
+  $("#rv-refresh").addEventListener("change", (e) => { if (!e.target.disabled) delete e.target.dataset.user; syncRefresh("rv", arrName()); });
+  $("#bk-refresh").addEventListener("change", () => syncRefresh("bk", $("#bk-refresh").dataset.arr || "Radarr/Sonarr"));
 
   function arrName() { return state.item.item.type === "movie" ? "Radarr" : "Sonarr"; }
 
@@ -743,6 +751,7 @@
         selections, confirmed: true, acknowledge_last_versions: !$("#rv-ack-row").hidden && $("#rv-ack").checked,
         covered_by: coveredBy,
         refresh: $("#rv-refresh").checked,
+        background: $("#rv-bg").checked,
         redownload, dry_run: state.practice,
       });
       $("#review").close();
@@ -1270,6 +1279,7 @@
         confirmed: true, dry_run: state.practice,
         redownload: !$("#bk-redownload-row").hidden && $("#bk-redownload").checked,
         refresh: $("#bk-refresh").checked,
+        background: $("#bk-bg").checked,
       });
       $("#bulk-dialog").close();
       followBulk(r.job_id, r.titles, r.dry_run);
@@ -1411,7 +1421,69 @@
     })();
     return activityLoading;
   }
-  $("#btn-act-refresh").addEventListener("click", () => loadActivity(true));
+  $("#btn-act-refresh").addEventListener("click", () => { loadActivity(true); loadQueue(); });
+
+  // ── Radarr/Sonarr background queue (shown at the top of Activity) ──
+  const Q_LABEL = { queued: "Waiting", running: "Running", done: "Done", failed: "Failed", cancelled: "Cancelled" };
+  let queueTasks = [], queueOpenLog = null;
+  function setQueueBadge(c) {
+    const n = (c?.queued || 0) + (c?.running || 0);
+    $$("[data-queue-badge]").forEach((b) => { b.hidden = !n; b.textContent = n ? String(n) : ""; });
+  }
+  async function loadQueue() {
+    try {
+      const d = await api("/api/queue");
+      queueTasks = d.tasks || [];
+      setQueueBadge(d.counts);
+      if (lastStatus) lastStatus.queue = d.counts;
+      renderQueue(d.counts);
+    } catch (_) { /* leave as is */ }
+  }
+  function renderQueue(c) {
+    const card = $("#queue-card");
+    card.hidden = !queueTasks.length;
+    if (!queueTasks.length) return;
+    const parts = [c.running ? `${c.running} running` : "", c.queued ? `${c.queued} waiting` : "", c.failed ? `${c.failed} failed` : ""].filter(Boolean);
+    $("#queue-count").textContent = parts.join(" · ") || "all done";
+    $("#btn-queue-clear").hidden = !queueTasks.some((t) => t.status === "done" || t.status === "cancelled");
+    $("#queue-list").innerHTML = queueTasks.slice(0, 40).map((t) => {
+      const what = t.redownload ? "refresh and re-download" : "refresh";
+      const eps = t.kind === "show" && t.episodes.length ? ` · ${plural(t.episodes.length, "episode")}` : "";
+      const when = whenText(new Date(t.updated * 1000).toISOString());
+      const acts = (t.status === "queued" ? `<button type="button" class="link-btn" data-qact="cancel" data-qid="${t.id}">Cancel</button>` : "")
+        + (t.status === "failed" || t.status === "cancelled" ? `<button type="button" class="link-btn" data-qact="retry" data-qid="${t.id}">Retry</button>` : "")
+        + (t.status === "done" || t.status === "failed" ? `<button type="button" class="link-btn" data-qlog="${t.id}">${queueOpenLog === t.id ? "Hide log" : "Log"}</button>` : "");
+      return `<li class="qrow qrow--${t.status}">
+        <span class="qrow__pill">${Q_LABEL[t.status] || t.status}</span>
+        <span class="qrow__text"><span class="qrow__title">${esc(t.title)}</span>
+          <span class="muted small">${esc(t.library || "")} · ${esc(t.arr || "")} ${what}${eps} · ${esc(when)}</span>
+          ${t.note ? `<span class="small qrow__note">${esc(t.note)}</span>` : ""}
+          ${queueOpenLog === t.id ? `<pre class="qrow__log" id="qlog-${t.id}">Loading…</pre>` : ""}</span>
+        <span class="qrow__acts">${acts}</span></li>`;
+    }).join("");
+    if (queueOpenLog) api(`/api/queue/${queueOpenLog}/log`).then((d) => { const el = $(`#qlog-${queueOpenLog}`); if (el) el.textContent = d.log || "(no log)"; }).catch(() => {});
+  }
+  $("#queue-list").addEventListener("click", async (e) => {
+    const a = e.target.closest("[data-qact]");
+    const l = e.target.closest("[data-qlog]");
+    if (l) { const id = Number(l.dataset.qlog); queueOpenLog = queueOpenLog === id ? null : id; renderQueue((await api("/api/queue")).counts); return; }
+    if (!a) return;
+    try { await api(`/api/queue/${a.dataset.qid}/${a.dataset.qact}`, {}); toast(a.dataset.qact === "retry" ? "Queued again." : "Cancelled."); }
+    catch (err) { toast(err.message, true); }
+    loadQueue();
+  });
+  $("#btn-queue-clear").addEventListener("click", async () => {
+    try { await api("/api/queue/clear", {}); } catch (err) { toast(err.message, true); }
+    loadQueue();
+  });
+  // Keep the badge (and the list, when Activity is open) current while work is waiting or running.
+  setInterval(() => {
+    const busy = (lastStatus?.queue?.queued || 0) + (lastStatus?.queue?.running || 0);
+    const open = !$("#view-activity").hidden;
+    if (document.visibilityState === "visible" && (open || busy || $$("[data-queue-badge]").some((b) => !b.hidden))) {
+      loadQueue();
+    }
+  }, 5000);
 
   // Pull to refresh (touch). Only starts when the page is scrolled to the very top.
   (function pullToRefresh() {
@@ -1602,6 +1674,7 @@
     try {
       lastStatus = await api("/api/status");
       applyConn(lastStatus.connected);
+      setQueueBadge(lastStatus.queue);
       renderSettings();
       maybeAttach(lastStatus.job);
     } catch (_) {}
@@ -1618,7 +1691,18 @@
     $("#redownload-default").checked = state.settings.redownload_default;
     $("#set-redownload-row").hidden = searchMode === "off";
     $("#refresh-default").checked = state.settings.refresh_after_removal;
+    $("#bg-default").checked = state.settings.background_arr;
   }
+  $("#bg-default").addEventListener("change", async (e) => {
+    const value = e.target.checked;
+    try {
+      state.settings = (await api("/api/settings", { background_arr: value })).settings;
+      toast(value ? "Radarr/Sonarr steps will run in the background by default." : "Runs will wait for Radarr/Sonarr by default.");
+    } catch (err) {
+      e.target.checked = !value;
+      toast(err.message, true);
+    }
+  });
   $("#refresh-default").addEventListener("change", async (e) => {
     const value = e.target.checked;
     try {
