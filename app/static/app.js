@@ -1491,7 +1491,7 @@
   $("#btn-act-refresh").addEventListener("click", () => { loadActivity(true); loadQueue(); });
 
   // ── Radarr/Sonarr background queue (shown at the top of Activity) ──
-  const Q_LABEL = { queued: "Waiting", running: "Running", done: "Done", failed: "Failed", cancelled: "Cancelled" };
+  const Q_LABEL = { queued: "Waiting", running: "Running", done: "Done", attention: "Needs attention", failed: "Failed", cancelled: "Cancelled" };
   let queueTasks = [], queueOpenLog = null;
   function setQueueBadge(c) {
     const n = (c?.queued || 0) + (c?.running || 0);
@@ -1510,7 +1510,8 @@
     const card = $("#queue-card");
     card.hidden = !queueTasks.length;
     if (!queueTasks.length) return;
-    const parts = [c.running ? `${c.running} running` : "", c.queued ? `${c.queued} waiting` : "", c.failed ? `${c.failed} failed` : ""].filter(Boolean);
+    const parts = [c.running ? `${c.running} running` : "", c.queued ? `${c.queued} waiting` : "",
+      c.attention ? `${c.attention} need${c.attention === 1 ? "s" : ""} attention` : "", c.failed ? `${c.failed} failed` : ""].filter(Boolean);
     $("#queue-count").textContent = parts.join(" · ") || "all done";
     $("#btn-queue-clear").hidden = !queueTasks.some((t) => t.status === "done" || t.status === "cancelled");
     $("#queue-list").innerHTML = queueTasks.slice(0, 40).map((t) => {
@@ -1518,8 +1519,8 @@
       const eps = t.kind === "show" && t.episodes.length ? ` · ${plural(t.episodes.length, "episode")}` : "";
       const when = whenText(new Date(t.updated * 1000).toISOString());
       const acts = (t.status === "queued" ? `<button type="button" class="link-btn" data-qact="cancel" data-qid="${t.id}">Cancel</button>` : "")
-        + (t.status === "failed" || t.status === "cancelled" ? `<button type="button" class="link-btn" data-qact="retry" data-qid="${t.id}">Retry</button>` : "")
-        + (t.status === "done" || t.status === "failed" ? `<button type="button" class="link-btn" data-qlog="${t.id}">${queueOpenLog === t.id ? "Hide log" : "Log"}</button>` : "");
+        + (["failed", "cancelled", "attention"].includes(t.status) ? `<button type="button" class="link-btn" data-qact="retry" data-qid="${t.id}">Retry</button>` : "")
+        + (["done", "failed", "attention"].includes(t.status) ? `<button type="button" class="link-btn" data-qlog="${t.id}">${queueOpenLog === t.id ? "Hide log" : "Log"}</button>` : "");
       return `<li class="qrow qrow--${t.status}">
         <span class="qrow__pill">${Q_LABEL[t.status] || t.status}</span>
         <span class="qrow__text"><span class="qrow__title">${esc(t.title)}</span>

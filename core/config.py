@@ -142,7 +142,10 @@ class Config:
         # report hasFile=false. If not, wait this many seconds and rescan again,
         # up to ARR_RESCAN_VERIFY_RETRIES times. Then proceed anyway with a warning.
         self._arr_rescan_verify_retries = _get_int("ARR_RESCAN_VERIFY_RETRIES", 2)
-        self._arr_rescan_retry_delay = _get_int("ARR_RESCAN_RETRY_DELAY", 5)
+        # First wait before re-running a rescan that didn't register the removals; doubles each time.
+        self._arr_rescan_retry_delay = _get_int("ARR_RESCAN_RETRY_DELAY", 30)
+        # Longest wait for one Radarr/Sonarr rescan that is still running (seconds).
+        self._arr_rescan_wait_max = _get_int("ARR_RESCAN_WAIT_MAX", 3600)
 
         # Libraries
         self._movie_libraries = _get_list("MOVIE_LIBRARIES", ["Movies", "Movies 4K"])
@@ -360,6 +363,10 @@ class Config:
     @property
     def arr_rescan_retry_delay(self) -> int:
         return self._arr_rescan_retry_delay
+
+    @property
+    def arr_rescan_wait_max(self) -> int:
+        return self._arr_rescan_wait_max
 
     # ── Libraries ─────────────────────────────────────────────────────
     @property

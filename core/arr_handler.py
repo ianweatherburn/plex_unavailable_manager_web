@@ -416,6 +416,66 @@ class ArrHandler:
         except Exception:
             return None
 
+    def get_command(self, arr_instance: str, command_id: int) -> Optional[dict]:
+        """The full command record (status, message, exception), or None if it can't be read."""
+        base_url, api_key = self._conf(arr_instance)
+        if not base_url or not command_id:
+            return None
+        try:
+            return self._get_json(base_url, api_key, f"/api/v3/command/{command_id}")
+        except Exception:
+            return None
+
+    def list_media_paths(self, arr_instance: str, item_id: int, is_movie: bool) -> Optional[list]:
+        """Paths of the files Radarr/Sonarr currently has on record for a movie or series
+        (moviefile / episodefile). None if the API can't be read."""
+        base_url, api_key = self._conf(arr_instance)
+        if not base_url or not item_id:
+            return None
+        try:
+            path = f"/api/v3/moviefile?movieId={item_id}" if is_movie else f"/api/v3/episodefile?seriesId={item_id}"
+            files = self._get_json(base_url, api_key, path)
+            return [f.get("path") or f.get("relativePath") or "" for f in (files or [])]
+        except Exception:
+            return None
+
+    async def wait_until_done(self, arr_instance: str, command_id: int, soft_timeout: int, hard_cap: int,
+                              label: str = "rescan", log_callback=None) -> tuple:
+        """Wait for a command to finish: completed, failed, aborted or cancelled. Past `soft_timeout`
+        it keeps waiting while the command still reports queued/started (a big show can take a long
+        time), up to `hard_cap`. Returns (status, message): status is the final status, "timeout", or
+        None if the command can't be read; message is the command's error text, if any."""
+        if not command_id:
+            return None, None
+        import time
+        start, checks, warned = time.time(), 0, False
+        while time.time() - start < hard_cap:
+            cmd = await asyncio.to_thread(self.get_command, arr_instance, command_id)
+            status = (cmd or {}).get("status")
+            if status in ("completed", "failed", "aborted", "cancelled"):
+                msg = None
+                if status != "completed":
+                    msg = (cmd or {}).get("exception") or (cmd or {}).get("message")
+                if log_callback:
+                    log_callback(f"[ARR] {label.capitalize()} {status} in {arr_instance} ({int(time.time() - start)}s)."
+                                 + (f" {str(msg).splitlines()[0][:300]}" if msg else ""))
+                return status, msg
+            if cmd is None and checks > 5:
+                return None, None
+            checks += 1
+            if checks == 1 and log_callback:
+                log_callback(f"[ARR] Waiting for {label} to finish in {arr_instance}...")
+            elif time.time() - start > soft_timeout and not warned and log_callback:
+                warned = True
+                log_callback(f"[ARR] {label.capitalize()} still running after {soft_timeout}s in {arr_instance}; "
+                             f"waiting for it to finish (up to {hard_cap}s).")
+            elif checks % 15 == 0 and log_callback:
+                log_callback(f"[ARR] Still waiting for {label} in {arr_instance} ({int(time.time() - start)}s)...")
+            await asyncio.sleep(2)
+        if log_callback:
+            log_callback(f"[WARN] {label.capitalize()} still not finished after {hard_cap}s in {arr_instance}.")
+        return "timeout", None
+
     async def wait_for_command(self, arr_instance: str, command_id: int, timeout: int,
                                label: str = "rescan", log_callback=None) -> bool:
         """Poll an *arr command until it completes, fails, or the timeout elapses.

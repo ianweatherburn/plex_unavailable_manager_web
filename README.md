@@ -353,3 +353,12 @@ background", on out of the box) the run finishes immediately and that step is qu
   task, and "Clear finished"; the Activity tab shows a badge while work is waiting or running.
 - With the switch off, the run waits for Radarr/Sonarr as before.
 
+### Making sure Radarr/Sonarr registered the removals
+
+After the rescan, the app waits for Radarr/Sonarr to report it finished and then checks their file
+list: none of the removed files may still be there (a copy that stayed is fine). If some are, it
+rescans again after 30 s, then 60 s (`ARR_RESCAN_VERIFY_RETRIES`, `ARR_RESCAN_RETRY_DELAY`), and then
+carries on; the title is marked "Needs attention" with the files still listed and the reason.
+A common reason is Sonarr's own scan stopping at *another* broken link in the same show folder
+(`FileNotFoundException … FileInfo.get_Length`): fix the show's remaining missing files, then Retry.
+

@@ -505,3 +505,5 @@ a:hover { color: var(--accent-hi); }
   font: inherit; font-size: 14px; font-weight: 600; padding: 10px; margin-top: 4px; cursor: pointer; }
 .num-input { width: 72px; height: 36px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text);
   font: inherit; font-size: 16px; text-align: center; flex-shrink: 0; }
+.qrow--attention .qrow__pill { background: #3a2f12; color: #f0c25a; }
+.qrow--attention .qrow__note { color: #f0c25a; }

@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any, Optional
 
-STATUSES = ("queued", "running", "done", "failed", "cancelled")
+STATUSES = ("queued", "running", "done", "attention", "failed", "cancelled")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -149,7 +149,7 @@ class ArrQueue:
     def retry(self, task_id: int) -> bool:
         with self._lock:
             return self._db.execute(
-                "UPDATE tasks SET status='queued', note=NULL, updated=? WHERE id=? AND status IN ('failed','cancelled')",
+                "UPDATE tasks SET status='queued', note=NULL, updated=? WHERE id=? AND status IN ('failed','cancelled','attention')",
                 (time.time(), int(task_id))).rowcount == 1
 
     def cancel(self, task_id: int) -> bool:
@@ -166,4 +166,4 @@ class ArrQueue:
 
     def summary(self) -> dict[str, Any]:
         c = self.counts()
-        return {"queued": c["queued"], "running": c["running"], "failed": c["failed"]}
+        return {"queued": c["queued"], "running": c["running"], "failed": c["failed"], "attention": c["attention"]}

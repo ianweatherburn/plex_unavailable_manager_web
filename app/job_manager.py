@@ -18,6 +18,8 @@ Single worker process, single user, one operation at a time (as in the TUI).
 
 import os
 import json
+import posixpath
+import re
 from datetime import datetime, timezone
 import time
 import uuid
@@ -1092,6 +1094,7 @@ class JobManager:
         affected: Dict[Any, tuple] = {}
         seasons: Dict[Any, set] = {}
         episodes: Dict[Any, set] = {}
+        self._removed_files_last: Dict[Any, List[str]] = {}
         for o in removed:
             it = o.item
             top_key = it.grandparent_rating_key if it.type == "episode" else it.rating_key
@@ -1101,6 +1104,9 @@ class JobManager:
                 seasons.setdefault(top_key, set()).add(int(it.parent_index))
                 if it.index is not None:
                     episodes.setdefault(top_key, set()).add((int(it.parent_index), int(it.index)))
+            media = next((m for m in it.media if m.media_id == o.selection.media_id), None)
+            if media is not None:
+                self._removed_files_last.setdefault(top_key, []).extend(p.file for p in media.parts)
         return affected, seasons, episodes
 
     def _arr_lock_get(self) -> asyncio.Lock:
@@ -1110,10 +1116,85 @@ class JobManager:
             self._arr_lock = asyncio.Lock()
         return self._arr_lock
 
-    async def _arr_core(self, job: "Job", affected: Dict, seasons: Dict, episodes: Dict, redownload: bool):
+    @staticmethod
+    def _file_key(path: str) -> str:
+        """Compare files across apps that mount the library at different paths: last two parts
+        ("Season 01/Show - S01E01 ….mkv", "Movie (2020)/Movie ….mkv"), case-insensitive."""
+        parts = [x for x in str(path or "").replace("\\", "/").split("/") if x]
+        return "/".join(parts[-2:]).casefold()
+
+    @staticmethod
+    def _short_name(path: str) -> str:
+        m = re.search(r"[Ss](\d{1,2})[Ee](\d{1,3})", str(path or ""))
+        return f"S{int(m.group(1)):02d}E{int(m.group(2)):02d}" if m else posixpath.basename(str(path or ""))
+
+    async def _confirm_rescans(self, job: "Job", removed_files: Dict[Any, List[str]]) -> Dict[Any, dict]:
+        """After the rescans are triggered: per title, wait for Radarr/Sonarr to say the rescan finished,
+        then check that none of the files that were removed are still on its file list. If some are (the
+        rescan failed or missed them), wait and rescan again, up to ARR_RESCAN_VERIFY_RETRIES times,
+        then carry on. Returns {title key: {"ok", "left": [names], "error": text or None}}."""
+        out: Dict[Any, dict] = {}
+        retries = max(0, self.config.arr_rescan_verify_retries)
+        base_delay = max(1, self.config.arr_rescan_retry_delay)
+        for key, t in list(getattr(self, "_rescan_targets", {}).items()):
+            wanted = {self._file_key(p): p for p in removed_files.get(key, []) if p}
+            cmd, error, left = t["command_id"], None, []
+            for attempt in range(retries + 1):
+                status, msg = await self.arr.wait_until_done(
+                    t["instance"], cmd, self.config.arr_rescan_timeout, self.config.arr_rescan_wait_max,
+                    label="rescan", log_callback=job.log)
+                error = None
+                if status not in ("completed", None):
+                    error = self._rescan_error_text(status, msg)
+                paths = await asyncio.to_thread(self.arr.list_media_paths, t["instance"], t["item_id"], t["is_movie"])
+                if paths is None:                       # can't read the file list: trust the status
+                    left = []
+                else:
+                    have = {self._file_key(p) for p in paths}
+                    left = [wanted[k] for k in wanted if k in have]
+                if not left and not error:
+                    if wanted and paths is not None:
+                        job.log(f"[ARR] Confirmed: {t['instance']} no longer lists the {len(wanted)} removed "
+                                f"file(s) of '{t['title']}'.")
+                    break
+                if not left and error and paths is not None and wanted:
+                    break                               # removed files are gone despite the error
+                if attempt == retries:
+                    break
+                delay = base_delay * (2 ** attempt)
+                job.log(f"[WARN] {t['instance']} still lists {len(left)} removed file(s) of '{t['title']}'"
+                        + (f" ({', '.join(self._short_name(x) for x in left[:8])}{'…' if len(left) > 8 else ''})" if left else "")
+                        + (f"; {error}" if error else "")
+                        + f". Rescanning again in {delay}s (attempt {attempt + 2}/{retries + 1}).")
+                await asyncio.sleep(delay)
+                trigger = self.arr.trigger_radarr_rescan if t["is_movie"] else self.arr.trigger_sonarr_rescan
+                cmd = await trigger(t["instance"], t["item_id"], t["title"], job.log) or cmd
+                if f"{t['instance']}:{t['item_id']}" in self._rescan_commands:
+                    self._rescan_commands[f"{t['instance']}:{t['item_id']}"] = cmd
+            out[key] = {"ok": not left, "left": [self._short_name(x) for x in left], "error": error if left else None}
+            if left:
+                job.log(f"[WARN] After {retries + 1} rescan(s) {t['instance']} still lists {len(left)} removed file(s) "
+                        f"of '{t['title']}'; continuing anyway.")
+        return out
+
+    @staticmethod
+    def _rescan_error_text(status: str, msg) -> str:
+        text = str(msg or "").strip()
+        m = re.search(r"Could not find file '([^']+)'", text)
+        if m:
+            return (f"its rescan stopped at a broken link it can't read ({JobManager._short_name(m.group(1))} → "
+                    f"{m.group(1)}); fix that title's other missing files, then retry")
+        if status == "timeout":
+            return "its rescan didn't finish in time"
+        first = text.splitlines()[0][:200] if text else ""
+        return f"its rescan {status}" + (f": {first}" if first else "")
+
+    async def _arr_core(self, job: "Job", affected: Dict, seasons: Dict, episodes: Dict, redownload: bool,
+                        removed_files: Optional[Dict[Any, List[str]]] = None):
         """Refresh (and with redownload: monitor + search) the given titles. Returns (note template with
-        "{arr}", state "done" | "error"). Never raises."""
+        "{arr}", state "done" | "error", per-title confirmation results). Never raises."""
         note = "{arr}: nothing matched"
+        confirmed: Dict[Any, dict] = {}
         async with self._arr_lock_get():
             try:
                 if affected:
@@ -1122,6 +1203,8 @@ class JobManager:
                         job.log(f"[ARR] Waiting {debounce}s before rescan (debounce)...")
                         await asyncio.sleep(debounce)
                     await self._refresh_arr_items(job, affected)
+                    if self._rescan_commands:
+                        confirmed = await self._confirm_rescans(job, removed_files or {})
                     if not self._rescan_commands:
                         note = ("{arr} has no matching entry, so nothing was refreshed" + (" or re-downloaded" if redownload else "")
                                 + ". Add it there, or check LIBRARY_MAPPINGS and the API keys")
@@ -1134,11 +1217,22 @@ class JobManager:
                         if self.pending_arr_count():
                             await self._search_arr(job)
                             note = "{arr} searching for replacements"
-                return note, "done"
+                return note, "done", confirmed
             except Exception as e:
                 logger.exception("arr follow-up failed")
                 job.log(f"[ERROR] Radarr/Sonarr step failed: {e}")
-                return "{arr} step failed: " + str(e), "error"
+                return "{arr} step failed: " + str(e), "error", confirmed
+
+    @staticmethod
+    def _title_note(note: str, arr: str, res: Optional[dict]) -> tuple:
+        """(text, state) for one title: the batch note, or what Radarr/Sonarr still lists."""
+        text = note.replace("{arr}", arr)
+        if not res or res.get("ok"):
+            return text, None
+        left = res.get("left") or []
+        shown = ", ".join(left[:6]) + ("…" if len(left) > 6 else "")
+        return (f"{arr} still lists {len(left)} removed file{'s' if len(left) != 1 else ''} ({shown})"
+                + (f": {res['error']}" if res.get("error") else "") + f". {text}."), "attention"
 
     async def _arr_followup(self, job: "Job", batch_id: str, removed: list, redownload: bool) -> str:
         """Rescan (and optionally monitor + search) in Radarr/Sonarr for what was removed, inside the run.
@@ -1153,7 +1247,8 @@ class JobManager:
             job._record("step", {"key": f"{o.selection.rating_key}:{o.selection.media_id}", "step": "arr",
                                  "state": "active", "text": f"Asking {self._arr_of(o.item)} to {verb}"})
         affected, seasons, episodes = await self._arr_collect(job, removed)
-        note, state = await self._arr_core(job, affected, seasons, episodes, redownload)
+        note, state, confirmed = await self._arr_core(job, affected, seasons, episodes, redownload,
+                                                      dict(self._removed_files_last))
 
         # note is a template: "{arr}" becomes Radarr (movies) or Sonarr (shows) for each title.
         arr_by_top: Dict[Any, str] = {}
@@ -1161,14 +1256,18 @@ class JobManager:
             it = o.item
             arr_by_top[it.grandparent_rating_key if it.type == "episode" else it.rating_key] = self._arr_of(it)
         fill = lambda name: note.replace("{arr}", name)  # noqa: E731
+        texts: Dict[Any, tuple] = {}
         for key, (obj, lib) in affected.items():
+            texts[key] = self._title_note(note, arr_by_top.get(key, "Radarr/Sonarr"), confirmed.get(key))
             self.audit.record(AuditEntry(batch_id=batch_id, dry_run=False, actor="web", library=lib,
                                          item_title=getattr(obj, "title", str(key)), rating_key=int(key),
-                                         arr_action=fill(arr_by_top.get(key, "Radarr/Sonarr")),
-                                         plex_result="arr follow-up"))
-        self._arr_steps(job, removed, lambda it: fill(self._arr_of(it)), state,
+                                         arr_action=texts[key][0], plex_result="arr follow-up"))
+        top_of = lambda it: it.grandparent_rating_key if it.type == "episode" else it.rating_key  # noqa: E731
+        attention = [t for t, st in texts.values() if st == "attention"]
+        self._arr_steps(job, removed, lambda it: texts.get(top_of(it), (fill(self._arr_of(it)), None))[0],
+                        "error" if attention and state == "done" else state,
                         lambda it: f"Covered by the same {self._arr_of(it)} request")
-        return fill(self._arr_names(removed))
+        return " ".join(attention) if attention else fill(self._arr_names(removed))
 
     def _arr_steps(self, job: "Job", removed: list, first_text, state: str, other_text) -> None:
         # One request per title: the first removed file of each title carries the result, the others
@@ -1202,7 +1301,8 @@ class JobManager:
                 library=lib, top_key=int(top), kind=kinds[top], title=getattr(target, "title", str(top)), arr=arr,
                 redownload=redownload,
                 target={"title": target.title, "year": getattr(target, "year", None),
-                        "files": [p.file for m in target.media for p in m.parts]},
+                        "files": [p.file for m in target.media for p in m.parts],
+                        "removed": list(self._removed_files_last.get(top, []))},
                 seasons=sorted(seasons.get(top, set())), episodes=sorted(episodes.get(top, set())),
                 files=files.get(top, 0), batch_id=batch_id)
             ahead_by_top[top] = self.arr_queue.ahead_of(tid)
@@ -1263,9 +1363,10 @@ class JobManager:
 
     async def _run_queue_group(self, tasks: List[dict], redownload: bool) -> None:
         job = Job("queue-" + "-".join(str(t["id"]) for t in tasks), "arr_queue")
-        affected, seasons, episodes = {}, {}, {}
+        affected, seasons, episodes, removed_files = {}, {}, {}, {}
         for t in tasks:
             tg = t["target"] or {}
+            removed_files[t["top_key"]] = list(tg.get("removed") or [])
             target = _ArrTarget(tg.get("title") or t["title"], tg.get("year"),
                                 [_ArrMedia([_ArrPart(f) for f in tg.get("files") or []])] if tg.get("files") else [])
             affected[t["top_key"]] = (target, t["library"])
@@ -1274,11 +1375,12 @@ class JobManager:
             if t["episodes"]:
                 episodes[t["top_key"]] = {tuple(e) for e in t["episodes"]}
         job.log(f"[QUEUE] Running {len(tasks)} task(s): " + ", ".join(f"#{t['id']} {t['title']}" for t in tasks))
-        note, state = await self._arr_core(job, affected, seasons, episodes, redownload)
+        note, state, confirmed = await self._arr_core(job, affected, seasons, episodes, redownload, removed_files)
         log = "\n".join(e["data"] for e in list(job._logs) if isinstance(e.get("data"), str))
         for t in tasks:
-            text = note.replace("{arr}", t["arr"] or "Radarr/Sonarr")
-            self.arr_queue.finish(t["id"], "done" if state == "done" else "failed", text, log)
+            text, st = self._title_note(note, t["arr"] or "Radarr/Sonarr", confirmed.get(t["top_key"]))
+            final = "failed" if state != "done" else (st or "done")
+            self.arr_queue.finish(t["id"], final, text, log)
             self.audit.record(AuditEntry(batch_id=t.get("batch_id") or job.id, dry_run=False, actor="queue",
                                          library=t["library"], item_title=t["title"], rating_key=int(t["top_key"]),
                                          arr_action=text, plex_result="arr follow-up (background)"))
@@ -1339,7 +1441,8 @@ class JobManager:
         rescanned: Dict[str, List[str]] = {}
         # Fresh rescan-command map for this batch.
         self._rescan_commands = {}
-        for media_obj, library_name in items_dict.values():
+        self._rescan_targets: Dict[Any, dict] = {}
+        for top_key, (media_obj, library_name) in items_dict.items():
             arr_instance = self.config.library_mappings.get(library_name)
             if not arr_instance:
                 continue
@@ -1361,6 +1464,8 @@ class JobManager:
                     command_id = await self.arr.trigger_radarr_rescan(arr_instance, item_id, title, job.log)
                     if command_id:
                         self._rescan_commands[f"{arr_instance}:{item_id}"] = command_id
+                        self._rescan_targets[top_key] = {"instance": arr_instance, "item_id": item_id,
+                                                         "is_movie": True, "command_id": command_id, "title": title}
                         rescanned.setdefault(group_label, []).append(
                             f"{title}{f' ({year})' if year else ''}"
                         )
@@ -1370,6 +1475,8 @@ class JobManager:
                     command_id = await self.arr.trigger_sonarr_rescan(arr_instance, item_id, title, job.log)
                     if command_id:
                         self._rescan_commands[f"{arr_instance}:{item_id}"] = command_id
+                        self._rescan_targets[top_key] = {"instance": arr_instance, "item_id": item_id,
+                                                         "is_movie": False, "command_id": command_id, "title": title}
                         rescanned.setdefault(group_label, []).append(title)
         job.log("[ARR] Rescan requests complete.")
 
@@ -1611,11 +1718,9 @@ class JobManager:
                 # (purged episodes now report hasFile=false). If not, the rescan
                 # ran before the change was visible; wait and rescan again, up to
                 # a bounded number of retries, then proceed anyway with a warning.
-                if not is_movie:
-                    rescan_timeout = self._rescan_timeout_for(
-                        is_movie, item.get("season_count", 0), base_timeout, max_timeout
-                    )
-                    await self._verify_and_reretry_rescan(job, arr_instance, item, rescan_timeout)
+                # (The removed files were already confirmed gone from Radarr/Sonarr, with rescans re-run
+                # if needed, in _confirm_rescans; the old per-episode hasFile check is not repeated, as it
+                # is wrong for episodes that keep a good copy.)
 
                 if is_movie:
                     # Step 2: monitor, Step 3: search.
