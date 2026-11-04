@@ -100,7 +100,10 @@
       show("item");
       if (state.itemKey !== arg || !state.item) openItem(arg);
     } else if (view === "progress") {
-      if (state.progress) show("progress"); else location.hash = "#library";
+      // A reload on the progress screen (iOS reloads home-screen apps it has suspended) used to bounce
+      // to Search and then back here when the running job was re-attached. Stay here and reattach.
+      show("progress");
+      if (!state.progress) reattachProgress();
     } else if (view === "health") {
       show("health"); loadHealth();
     } else if (view === "activity") {
@@ -746,6 +749,7 @@
       const labels = {
         title: state.item.item.title, itemKey: state.itemKey, dryRun: r.dry_run, redownload,
         refresh: $("#rv-refresh").checked,
+        fromHealth: state.origin === "health",
         arrName: arrName(),
         items: allVersions().filter((v) => state.selected.has(v.key))
           .map(({ key, ep, ver }) => ({ key, name: epName(ep), thumb: ep.thumb, version: shortLabel(ver) })),
@@ -768,7 +772,7 @@
     const cards = new Map();
     const steps = ["check", "unlink", "plex"].concat(labels.redownload || labels.refresh ? ["arr"] : []);
     labels.items.forEach((it) => cards.set(it.key, { ...it, steps: Object.fromEntries(steps.map((s) => [s, { state: "wait", text: "" }])) }));
-    state.progress = { jobId, labels, cards, done: false, fromHealth: state.origin === "health" };
+    state.progress = { jobId, labels, cards, done: false, fromHealth: labels.fromHealth ?? state.origin === "health" };
     $("#prog-eyebrow").textContent = labels.title || "";
     $("#prog-title").textContent = `${labels.dryRun ? "Practice run" : "Removing"}: ${plural(cards.size, "missing file")}`;
     $("#prog-summary").hidden = true;
@@ -794,10 +798,10 @@
     const n = since ? Math.floor((Date.now() - since) / 1000) : 0;
     return n >= 3 ? ` · ${n} s` : "";
   };
+  // Once a second: only the "· 12 s" counters change; the cards (and their thumbnails) are not rebuilt.
+  // Rebuilding every card each second was heavy on iPhones with many files in a run.
   setInterval(() => {
-    const p = state.progress;
-    if (p && !p.done && !$("#view-progress").hidden &&
-        [...p.cards.values()].some((c) => Object.values(c.steps).some((x) => x.state === "active"))) renderProgress();
+    if (!$("#view-progress").hidden) $$("#prog-items [data-since]").forEach((el) => { el.textContent = elapsed(Number(el.dataset.since)); });
     if (bulkView.since && !$("#view-health").hidden) drawBulkCurrent();
   }, 1000);
 
@@ -812,7 +816,7 @@
       const steps = Object.entries(c.steps).map(([name, s]) => {
         const label = s.text || (name === "arr"
           ? `Ask ${p.labels.arrName || "Radarr/Sonarr"} to ${p.labels.redownload ? "refresh and re-download" : "refresh"}` : STEP_LABELS[name]);
-        return `<li class="step step--${s.state}"><span class="step__dot"></span><span>${esc(label)}${s.state === "active" ? elapsed(s.since) : ""}</span></li>`;
+        return `<li class="step step--${s.state}"><span class="step__dot"></span><span>${esc(label)}${s.state === "active" && s.since ? `<span data-since="${s.since}">${elapsed(s.since)}</span>` : ""}</span></li>`;
       }).join("");
       return `<article class="prog${st === "active" ? " prog--active" : ""}">
         <div class="prog__head">${stillHtml(c.thumb, "still still--sm")}
@@ -1609,13 +1613,38 @@
   });
 
   // Follow a remove job this page did not start (reload, or iOS dropped the tab).
+  let attaching = false;
+  async function attachJob(job) {
+    if (attaching || state.streamJobId === job.id) return;
+    attaching = true;
+    try {
+      const labels = store.get(LABELS_KEY, {})[job.id] || { title: "", items: [], redownload: false, dryRun: false };
+      beginProgress(job.id, labels);
+      if (location.hash !== "#progress") location.hash = "#progress";
+      const following = followJob(job.id, 0);
+      attaching = false;
+      await following;
+    } finally { attaching = false; }
+  }
   async function maybeAttach(job) {
     // Only a job that is still running takes over the screen; finished runs are in Activity.
     if (!job || job.kind !== "remove" || job.done || state.streamJobId) return;
-    const labels = store.get(LABELS_KEY, {})[job.id] || { title: "", items: [], redownload: false, dryRun: false };
-    beginProgress(job.id, labels);
-    location.hash = "#progress";
-    await followJob(job.id, 0);
+    await attachJob(job);
+  }
+  // Landed on #progress with nothing in memory (page reloaded): show the job again, running or just
+  // finished, instead of jumping to Search. No remove job at all -> Search, without a history entry.
+  async function reattachProgress() {
+    $("#prog-eyebrow").textContent = "";
+    $("#prog-title").textContent = "Reconnecting…";
+    $("#prog-items").innerHTML = "";
+    $("#prog-summary").hidden = true;
+    try {
+      const st = await api("/api/status");
+      lastStatus = st;
+      if (state.progress || state.streamJobId) return;
+      if (st.job && st.job.kind === "remove") { await attachJob(st.job); return; }
+    } catch (_) { /* fall through */ }
+    if (location.hash === "#progress" && !state.progress) history.replaceState(null, "", "#library"), route();
   }
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
