@@ -80,6 +80,23 @@
       <div class="search-history" id="search-history" role="listbox" aria-label="Recent searches" hidden></div>
       </div>
 
+      <div class="grid-tools">
+        <span class="grid-tools__count" id="grid-count" aria-live="polite"></span>
+        <label class="sort-pick" title="Sort">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16"/><path d="M3 16l4 4 4-4"/><path d="M17 20V4"/><path d="M13 8l4-4 4 4"/></svg>
+          <span id="sort-label">Title A–Z</span>
+          <svg class="ico sort-pick__chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          <select id="sort-select" aria-label="Sort by">
+            <option value="title-asc">Title A–Z</option>
+            <option value="title-desc">Title Z–A</option>
+            <option value="released-desc">Release date, newest first</option>
+            <option value="released-asc">Release date, oldest first</option>
+            <option value="added-desc">Date added, newest first</option>
+            <option value="added-asc">Date added, oldest first</option>
+          </select>
+        </label>
+      </div>
+
       <div id="poster-grid" class="poster-grid" aria-live="polite"></div>
       <div id="grid-sentinel" class="grid-sentinel"></div>
     </section>

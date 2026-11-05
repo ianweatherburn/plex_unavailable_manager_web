@@ -149,6 +149,18 @@ a:hover { color: var(--accent-hi); }
   background: var(--raised); color: var(--text-2); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
 .search__clear .ico { width: 16px; height: 16px; }
 
+/* Sort menu under the search bar: a native <select> laid over a chip, so iOS shows its own picker. */
+.grid-tools { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: -4px 0 14px; }
+.grid-tools__count { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sort-pick { position: relative; flex-shrink: 0; height: 32px; padding: 0 10px; border-radius: 16px; border: 1px solid var(--line);
+  background: var(--surface); color: #c9cdd2; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center;
+  gap: 6px; cursor: pointer; }
+.sort-pick .ico { width: 15px; height: 15px; }
+.sort-pick__chev { color: var(--muted); }
+.sort-pick:focus-within { border-color: var(--accent); }
+.sort-pick select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer;
+  font-size: 16px; /* 16px stops iOS zooming in */ }
+
 /* ── Posters ─────────────────────────────────────────────── */
 .poster-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 16px 12px; }
 .poster-card { display: flex; flex-direction: column; gap: 6px; color: var(--text); background: none;

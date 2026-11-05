@@ -323,7 +323,7 @@ class JobManager:
             "excluded": excluded,
             "sections": [s.title for s in sections],
             "count": len(items),
-            "items": [{k: v for k, v in it.items() if k != "sort_key"} for it in items],
+            "items": items,
         }
 
     # ── Safety core plumbing ──────────────────────────────────────────
@@ -1795,6 +1795,9 @@ def library_item(obj, library_name: str, media_type: str) -> dict:
         "guid": _match_guid(_raw(obj, "guid")),
         "seasons": int(seasons) if seasons and str(seasons).isdigit() else None,
         "sort_key": (_raw(obj, "titleSort") or title).lower(),
+        # For the Search sort menu: Plex's release date (YYYY-MM-DD) and when it was added (epoch seconds).
+        "released": _raw(obj, "originallyAvailableAt") or None,
+        "added_at": int(_raw(obj, "addedAt")) if str(_raw(obj, "addedAt") or "").isdigit() else None,
     }
 
 

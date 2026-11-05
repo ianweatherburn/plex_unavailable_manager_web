@@ -15,6 +15,12 @@
   const PRACTICE_KEY = "pum.practice";
   const LAST_SEEN_KEY = "pum.lastSeenJob";
   const LABELS_KEY = "pum.jobLabels";
+  const SORT_KEY = "pum.sort";
+  const SORTS = {
+    "title-asc": "Title A–Z", "title-desc": "Title Z–A",
+    "released-desc": "Newest released", "released-asc": "Oldest released",
+    "added-desc": "Newest added", "added-asc": "Oldest added",
+  };
   const PAGE = 90;
 
   const state = {
@@ -22,6 +28,7 @@
     lib: { show: null, movie: null },     // loaded library payloads
     section: "all",
     query: "",
+    sort: "title-asc",                     // Search grid order (remembered on this device)
     rendered: 0,
     filtered: [],
     item: null,                            // last check result
@@ -156,6 +163,7 @@
     state.filtered = [];
     state.rendered = 0;
     $("#section-chips").hidden = true;
+    $("#grid-count").textContent = "";
     $("#poster-grid").innerHTML = `<div class="grid-loading" role="status">
       <svg class="ico spin" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/></svg>
       <span>Loading ${type === "show" ? "shows" : "movies"}…</span></div>`;
@@ -260,8 +268,12 @@
       `<button type="button" class="chip${state.section === s ? " is-on" : ""}" data-section="${esc(s)}">${s === "all" ? "All" : esc(s)}</button>`).join("");
     $$("[data-section]", chips).forEach((b) => b.addEventListener("click", () => { state.section = b.dataset.section; renderGrid(); }));
 
-    state.filtered = displayItems(lib);
+    state.filtered = sortItems(displayItems(lib));
     state.rendered = 0;
+    const noun = state.type === "show" ? ["show", "shows"] : ["movie", "movies"];
+    $("#grid-count").textContent = state.query
+      ? `${plural(state.filtered.length, "match", "matches")}`
+      : plural(state.filtered.length, noun[0], noun[1]);
     $("#poster-grid").innerHTML = state.filtered.length ? "" :
       `<div class="empty">${state.query ? "Nothing matches that search." : "This library is empty."}</div>`;
     renderMore();
@@ -303,6 +315,8 @@
       if (twin && twin.ids.length < 4) {
         twin.ids.push(it.id); twin.libs.push(it.library_name);
         twin.seasons = Math.max(twin.seasons || 0, it.seasons || 0) || null;
+        twin.added_at = Math.max(twin.added_at || 0, it.added_at || 0) || null;   // latest copy added
+        twin.released = twin.released || it.released;
         return;
       }
       const e = { ...it, ids: [it.id], libs: [it.library_name] };
@@ -311,6 +325,40 @@
     });
     return out;
   }
+
+  // Sort the grid. Titles use Plex's sort title ("The Office" files under O) with natural number order
+  // ("Saw 2" before "Saw 10"). Dates: release date (year if that's all Plex has) or date added; titles
+  // without that date always go last, and ties fall back to title A–Z.
+  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+  function sortValue(it, field) {
+    if (field === "added") return it.added_at || null;
+    if (field === "released") return it.released || (it.year ? `${it.year}-00-00` : null);
+    return it.sort_key || (it.title || "").toLowerCase();
+  }
+  function sortItems(items) {
+    const [field, dir] = (SORTS[state.sort] ? state.sort : "title-asc").split("-");
+    const sign = dir === "desc" ? -1 : 1;
+    const byTitle = (a, b) => collator.compare(sortValue(a, "title"), sortValue(b, "title"));
+    return items.slice().sort((a, b) => {
+      if (field === "title") return sign * byTitle(a, b);
+      const va = sortValue(a, field), vb = sortValue(b, field);
+      if (va == null || vb == null) return va == null && vb == null ? byTitle(a, b) : (va == null ? 1 : -1);
+      const c = typeof va === "number" ? va - vb : (va < vb ? -1 : va > vb ? 1 : 0);
+      return c ? sign * c : byTitle(a, b);
+    });
+  }
+  const sortSelect = $("#sort-select");
+  function syncSort() {
+    sortSelect.value = state.sort;
+    $("#sort-label").textContent = SORTS[state.sort];
+  }
+  sortSelect.addEventListener("change", () => {
+    state.sort = SORTS[sortSelect.value] ? sortSelect.value : "title-asc";
+    store.set(SORT_KEY, state.sort);
+    syncSort();
+    window.scrollTo(0, 0);
+    renderGrid();
+  });
 
   function renderMore() {
     const grid = $("#poster-grid");
@@ -1861,6 +1909,8 @@
 
   // ── Boot ───────────────────────────────────────────────────────────
   state.practice = store.get(PRACTICE_KEY, appEl.dataset.defaultDryRun !== "false");
+  state.sort = SORTS[store.get(SORT_KEY, "title-asc")] ? store.get(SORT_KEY, "title-asc") : "title-asc";
+  syncSort();
   applyPractice();
   renderTypeChips();
   route();

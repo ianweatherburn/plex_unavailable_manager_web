@@ -25,13 +25,15 @@ def test_show_without_optional_fields_does_not_reload():
     it = library_item(show, "Shows", "show")
     assert it == {"id": "10", "title": "The Handmaid's Tale", "original_title": None, "year": None,
                   "library_name": "Shows", "thumb": None, "guid": "plex://show/abc", "seasons": 6,
-                  "sort_key": "the handmaid's tale"}
+                  "sort_key": "the handmaid's tale", "released": None, "added_at": None}
 
 
 def test_movie_fields():
     movie = _obj(Movie, '<Video ratingKey="20" key="/library/metadata/20" type="movie" title="Amélie" '
                         'titleSort="Amelie" originalTitle="Le Fabuleux Destin d&apos;Amélie Poulain" year="2001" '
-                        'thumb="/library/metadata/20/thumb/1" guid="local://20"/>')
+                        'thumb="/library/metadata/20/thumb/1" guid="local://20" '
+                        'originallyAvailableAt="2001-04-25" addedAt="1700000000"/>')
     it = library_item(movie, "Movies", "movie")
     assert it["year"] == 2001 and it["original_title"].startswith("Le Fabuleux")
     assert it["sort_key"] == "amelie" and it["guid"] is None and it["seasons"] is None
+    assert it["released"] == "2001-04-25" and it["added_at"] == 1700000000
