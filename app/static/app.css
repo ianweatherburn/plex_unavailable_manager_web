@@ -525,3 +525,7 @@ a:hover { color: var(--accent-hi); }
 .health-prog__head #health-found { margin-left: auto; }
 .health-prog__spin { width: 18px; height: 18px; color: var(--accent); flex-shrink: 0; }
 .health-prog__note { margin: 6px 0 10px; }
+
+/* Refresh button on Search spins while the library list is being read from Plex. */
+#btn-reload.is-busy .ico { animation: spin 0.9s linear infinite; }
+#btn-reload:disabled { cursor: default; opacity: 0.8; }

@@ -362,3 +362,17 @@ carries on; the title is marked "Needs attention" with the files still listed an
 A common reason is Sonarr's own scan stopping at *another* broken link in the same show folder
 (`FileNotFoundException … FileInfo.get_Length`): fix the show's remaining missing files, then Retry.
 
+
+### Library list cache (Search grid)
+
+Reading every show and movie from Plex takes a while on large libraries, so the list behind the Search
+grid is cached in `/config/library-cache-show.json` and `/config/library-cache-movie.json` (shared by
+every device, kept across restarts). It is read from Plex again when:
+
+* it is older than **Settings → Library list** (default 24 hours; 0 = every time Search opens);
+* you tap the refresh button on Search (the posters stay on screen while it re-reads);
+* the configured library names (`TV_LIBRARIES` / `MOVIE_LIBRARIES`) change.
+
+A title that leaves Plex through this app (its last copy removed) is dropped from the list straight
+away. The count under the search bar says when the list was last read ("162 shows · updated 3 h ago").
+The cache only feeds the grid: every check and removal still reads Plex fresh.

@@ -54,7 +54,7 @@
     <section id="view-library" class="view" aria-labelledby="lib-title">
       <header class="view-head">
         <h1 id="lib-title" class="h1">Search</h1>
-        <button type="button" class="icon-btn" id="btn-reload" aria-label="Reload library list">
+        <button type="button" class="icon-btn" id="btn-reload" aria-label="Read the library list from Plex again" title="Read the library list from Plex again">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 4v5h-5"/></svg>
         </button>
       </header>
@@ -281,6 +281,13 @@
           <span class="muted">Starting position of the "Run in the background" switch on the review sheet. On: removals finish straight away and the Radarr/Sonarr refresh / re-download is queued and worked through one title at a time (follow it in Activity; it survives restarts). Off: the run waits for Radarr/Sonarr. Saved for every device.</span>
         </span>
         <input type="checkbox" id="bg-default" class="switch" />
+      </label>
+      <label class="setting" id="set-cache-row">
+        <span class="setting__text">
+          <span class="setting__title">Library list</span>
+          <span class="muted">Hours the Search list of shows and movies is kept before it is read from Plex again (0 = every time). The refresh button on Search re-reads it at any time. Removals made here update it straight away.</span>
+        </span>
+        <input type="number" id="cache-hours" class="num-input" min="0" max="168" step="1" inputmode="numeric" />
       </label>
       <label class="setting" id="set-history-row">
         <span class="setting__text">

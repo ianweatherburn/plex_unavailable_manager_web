@@ -198,8 +198,18 @@ async def libraries(request: Request, payload: dict = Body(...)):
     media_type = payload.get("media_type")
     if media_type not in ("movie", "show"):
         return JSONResponse({"ok": False, "error": "media_type must be 'movie' or 'show'."}, status_code=400)
-    result = await manager.load_libraries(media_type)
+    result = await manager.load_libraries(media_type, force=bool(payload.get("force")))
     return JSONResponse(result, status_code=200 if result.get("ok") else 502)
+
+
+@app.get("/api/library-cache")
+async def library_cache(request: Request):
+    """When each cached Search list was read from Plex, its size, and whether it is still within the
+    "library_cache_hours" setting. Cheap: lets a device see whether its copy is out of date."""
+    guard = _require_auth_json(request)
+    if guard:
+        return guard
+    return {"ok": True, **manager.library_cache_status()}
 
 
 @app.post("/api/check")

@@ -28,6 +28,7 @@
     lib: { show: null, movie: null },     // loaded library payloads
     section: "all",
     query: "",
+    libUpdating: null,                     // "show"/"movie" while that list is being re-read
     sort: "title-asc",                     // Search grid order (remembered on this device)
     rendered: 0,
     filtered: [],
@@ -43,7 +44,7 @@
     stream: null,
     streamJobId: null,
     autoMode: false,
-    settings: { redownload_default: true, refresh_after_removal: true, background_arr: true, search_history_size: 20 },
+    settings: { redownload_default: true, refresh_after_removal: true, background_arr: true, search_history_size: 20, library_cache_hours: 24 },
     history: [],                          // recent searches, newest first (server-side)  // app-wide, from /api/settings
     progress: null,                        // {jobId, title, itemKey, cards: Map}
   };
@@ -121,7 +122,7 @@
     } else {
       state.origin = null;            // titles opened from here on came from Search
       show("library");
-      if (!state.lib[state.type]) loadLibrary();
+      if (!state.lib[state.type]) loadLibrary(); else checkLibrary();
     }
   }
   window.addEventListener("hashchange", route);
@@ -149,32 +150,95 @@
     state.section = "all";
     renderTypeChips();
     window.scrollTo(0, 0);
-    if (state.lib[state.type]) renderGrid(); else loadLibrary();
+    if (state.lib[state.type]) { renderGrid(); checkLibrary(); } else loadLibrary();
   }));
   function renderTypeChips() {
     $$("[data-type]").forEach((b) => b.classList.toggle("is-on", b.dataset.type === state.type));
     $("#search").placeholder = state.type === "show" ? "Search shows" : "Search movies";
   }
 
-  async function loadLibrary(force = false) {
+  // The library list comes from the server's cache (read from Plex at most once a day by default, or
+  // when you tap refresh). Opening Search again only asks the server whether that cache changed.
+  async function loadLibrary(force = false, quiet = false) {
     const type = state.type;
-    if (state.lib[type] && !force) return renderGrid();
+    if (state.lib[type] && !force && !quiet) return renderGrid();
+    const btn = $("#btn-reload");
+    if (quiet && state.lib[type]) {
+      // Keep the posters on screen while the list is re-read; just show that it's updating.
+      btn.classList.add("is-busy"); btn.disabled = true;
+      state.libUpdating = type; renderCount();
+      try {
+        const lib = await api("/api/libraries", { media_type: type, force });
+        const old = state.lib[type];
+        state.lib[type] = lib;
+        if (type === state.type) {
+          const changed = !old || old.items.length !== lib.items.length || old.items.some((it, i) => it.id !== lib.items[i]?.id);
+          changed ? renderGrid() : renderCount();
+        }
+        if (force) toast(`${state.type === "show" ? "Shows" : "Movies"} re-read from Plex.`);
+      } catch (e) {
+        toast(e.message, true);
+      } finally {
+        btn.classList.remove("is-busy"); btn.disabled = false;
+        state.libUpdating = null; renderCount();
+      }
+      return;
+    }
     // Forget the other library's list first, so the scroll-to-load-more trigger can't put its posters back.
     state.filtered = [];
     state.rendered = 0;
     $("#section-chips").hidden = true;
     $("#grid-count").textContent = "";
+    btn.classList.add("is-busy"); btn.disabled = true;
     $("#poster-grid").innerHTML = `<div class="grid-loading" role="status">
       <svg class="ico spin" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/></svg>
       <span>Loading ${type === "show" ? "shows" : "movies"}…</span></div>`;
     try {
-      state.lib[type] = await api("/api/libraries", { media_type: type });
+      state.lib[type] = await api("/api/libraries", { media_type: type, force });
       if (type === state.type) renderGrid();
     } catch (e) {
       $("#poster-grid").innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+    } finally {
+      btn.classList.remove("is-busy"); btn.disabled = false;
     }
   }
-  $("#btn-reload").addEventListener("click", () => loadLibrary(true));
+  $("#btn-reload").addEventListener("click", () => loadLibrary(true, !!state.lib[state.type]));
+
+  // Back on Search (or the app comes back to the front): if the server's list is newer than ours
+  // (another device, or a title left Plex) fetch it; if it is older than the cache setting, re-read Plex.
+  let libChecking = false;
+  async function checkLibrary() {
+    const type = state.type, mine = state.lib[type];
+    if (!mine || libChecking || state.libUpdating) return;
+    libChecking = true;
+    try {
+      const st = (await api("/api/library-cache"))[type];
+      if (!st || !st.fresh || st.cached_at !== mine.cached_at || st.count !== mine.items.length) await loadLibrary(false, true);
+    } catch (_) { /* offline: keep what we have */ }
+    finally { libChecking = false; }
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && !$("#view-library").hidden) checkLibrary();
+  });
+
+  function updatedAgo(ts) {
+    if (!ts) return "";
+    const s = Math.max(0, Date.now() / 1000 - ts);
+    if (s < 60) return "updated just now";
+    if (s < 3600) return `updated ${Math.floor(s / 60)} min ago`;
+    if (s < 86400) return `updated ${Math.floor(s / 3600)} h ago`;
+    return `updated ${new Date(ts * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short" })}`;
+  }
+  function renderCount() {
+    const lib = state.lib[state.type], el = $("#grid-count");
+    if (!lib) { el.textContent = ""; return; }
+    const noun = state.type === "show" ? ["show", "shows"] : ["movie", "movies"];
+    const n = state.query ? plural(state.filtered.length, "match", "matches") : plural(state.filtered.length, noun[0], noun[1]);
+    const when = state.libUpdating === state.type ? "updating from Plex…" : updatedAgo(lib.cached_at);
+    el.textContent = when ? `${n} · ${when}` : n;
+    el.title = lib.cached_at ? `List read from Plex ${new Date(lib.cached_at * 1000).toLocaleString()}. Tap ↻ to read it again.` : "";
+  }
+  setInterval(() => { if (!$("#view-library").hidden) renderCount(); }, 60000);
 
   let searchTimer = null;
   const searchBox = $("#search");
@@ -270,10 +334,7 @@
 
     state.filtered = sortItems(displayItems(lib));
     state.rendered = 0;
-    const noun = state.type === "show" ? ["show", "shows"] : ["movie", "movies"];
-    $("#grid-count").textContent = state.query
-      ? `${plural(state.filtered.length, "match", "matches")}`
-      : plural(state.filtered.length, noun[0], noun[1]);
+    renderCount();
     $("#poster-grid").innerHTML = state.filtered.length ? "" :
       `<div class="empty">${state.query ? "Nothing matches that search." : "This library is empty."}</div>`;
     renderMore();
@@ -1819,6 +1880,7 @@
     $("#refresh-default").checked = state.settings.refresh_after_removal;
     $("#bg-default").checked = state.settings.background_arr;
     $("#history-size").value = state.settings.search_history_size;
+    $("#cache-hours").value = state.settings.library_cache_hours;
     syncHistoryBtn();
   }
   $("#history-size").addEventListener("change", async (e) => {
@@ -1828,6 +1890,15 @@
       state.settings = (await api("/api/settings", { search_history_size: n })).settings;
       await loadHistory();
       toast(n ? `Search history keeps the last ${plural(n, "search", "searches")}.` : "Search history is off.");
+    } catch (err) { toast(err.message, true); }
+  });
+  $("#cache-hours").addEventListener("change", async (e) => {
+    const n = Math.max(0, Math.min(168, Math.round(Number(e.target.value) || 0)));
+    e.target.value = n;
+    try {
+      state.settings = (await api("/api/settings", { library_cache_hours: n })).settings;
+      toast(n ? `The library list is re-read from Plex when it is ${n} h old, or when you tap refresh.`
+              : "The library list is re-read from Plex every time Search opens.");
     } catch (err) { toast(err.message, true); }
   });
   $("#bg-default").addEventListener("change", async (e) => {

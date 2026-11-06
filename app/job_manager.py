@@ -205,8 +205,10 @@ class JobManager:
         self.connected = False
         self.connection_error: Optional[str] = None
 
-        # Library cache: {"movie": [items...], "show": [items...]}
-        self._library_cache: Dict[str, List[dict]] = {"movie": [], "show": []}
+        # Library list cache ({"movie": payload, "show": payload}), also kept in /config so it survives
+        # restarts. See load_libraries.
+        self._library_cache: Dict[str, Optional[dict]] = {"movie": None, "show": None}
+        self._library_locks: Dict[str, asyncio.Lock] = {}
 
         # ARR purge tracking (shape used by the carried-over v2 ARR flow)
         self.purged_items: Dict[str, list] = {}
@@ -291,18 +293,36 @@ class JobManager:
 
     # ── Library loading ───────────────────────────────────────────────
 
-    async def load_libraries(self, media_type: str) -> dict:
-        """Load (and cache) the movie or show list. media_type is 'movie' or 'show'."""
+    async def load_libraries(self, media_type: str, force: bool = False) -> dict:
+        """The movie or show list for the Search grid. media_type is 'movie' or 'show'.
+
+        Reading every title from Plex takes a while on big libraries, so the list is cached in memory
+        and in /config/library-cache-<type>.json, shared by every device and kept across restarts.
+        It is read from Plex again when: force=True (the refresh button), the cache is older than the
+        "library_cache_hours" setting (default 24; 0 = always read from Plex), or the configured
+        library names changed. Titles that leave Plex through this app are dropped from it straight away.
+        The list only feeds the grid; every check and removal still reads Plex fresh."""
+        lock = self._library_locks.setdefault(media_type, asyncio.Lock())
+        async with lock:    # two devices opening Search at once share one Plex read
+            allowed = sorted(self.config.movie_libraries if media_type == "movie" else self.config.tv_libraries)
+            if not force:
+                cached = self._library_cache.get(media_type) or self._read_library_cache(media_type)
+                if cached and self._library_cache_fresh(cached, allowed):
+                    self._library_cache[media_type] = cached
+                    return self._library_payload(cached, from_cache=True)
+            result = await self._read_libraries_from_plex(media_type, allowed)
+            if not result.get("ok"):
+                return result
+            self._library_cache[media_type] = result
+            self._write_library_cache(media_type, result)
+            return self._library_payload(result, from_cache=False)
+
+    async def _read_libraries_from_plex(self, media_type: str, allowed: List[str]) -> dict:
         if not self.connected and not await self.connect():
             return {"ok": False, "error": self.connection_error or "Not connected to Plex"}
-
-        allowed = (
-            self.config.movie_libraries if media_type == "movie"
-            else self.config.tv_libraries
-        )
         try:
             sections, excluded = await asyncio.to_thread(
-                self.plex.get_library_sections, media_type, allowed
+                self.plex.get_library_sections, media_type, list(allowed)
             )
         except Exception as e:
             return {"ok": False, "error": f"Failed to query Plex libraries: {e}"}
@@ -317,14 +337,116 @@ class JobManager:
                 return {"ok": False, "error": f"Failed to load items from '{section.title}': {e}"}
             items.extend(library_item(obj, section.title, media_type) for obj in section_items)
         items.sort(key=lambda x: x["sort_key"])
-        self._library_cache[media_type] = items
         return {
             "ok": True,
+            "media_type": media_type,
+            "allowed": list(allowed),
+            "cached_at": time.time(),
             "excluded": excluded,
             "sections": [s.title for s in sections],
-            "count": len(items),
             "items": items,
         }
+
+    def _library_cache_path(self, media_type: str) -> str:
+        return os.path.join(os.path.dirname(self.config.audit_db) or ".", f"library-cache-{media_type}.json")
+
+    def _library_cache_fresh(self, cached: dict, allowed: List[str]) -> bool:
+        hours = self.get_settings().get("library_cache_hours", 24)
+        if hours <= 0 or cached.get("allowed") != list(allowed):
+            return False
+        age = time.time() - float(cached.get("cached_at") or 0)
+        return 0 <= age < hours * 3600
+
+    @staticmethod
+    def _library_payload(cached: dict, from_cache: bool) -> dict:
+        items = cached.get("items") or []
+        return {"ok": True, "excluded": cached.get("excluded") or [], "sections": cached.get("sections") or [],
+                "count": len(items), "items": items, "cached_at": cached.get("cached_at"),
+                "from_cache": from_cache}
+
+    def _read_library_cache(self, media_type: str) -> Optional[dict]:
+        try:
+            with open(self._library_cache_path(media_type), encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data.get("ok") and isinstance(data.get("items"), list):
+                return data
+        except FileNotFoundError:
+            pass
+        except Exception as e:  # unreadable: read Plex again, never fail the page
+            logger.warning("library cache for %s unreadable (%s); reading Plex", media_type, e)
+        return None
+
+    def _write_library_cache(self, media_type: str, data: dict) -> None:
+        path = self._library_cache_path(media_type)
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, path)
+        except OSError as e:
+            logger.warning("could not save the library cache (%s)", e)
+
+    def library_cache_status(self) -> dict:
+        out = {}
+        for t in ("show", "movie"):
+            c = self._library_cache.get(t) or self._read_library_cache(t)
+            allowed = sorted(self.config.movie_libraries if t == "movie" else self.config.tv_libraries)
+            out[t] = ({"cached_at": c.get("cached_at"), "count": len(c.get("items") or []),
+                       "fresh": self._library_cache_fresh(c, allowed)} if c else None)
+        return out
+
+    def clear_library_cache(self) -> None:
+        for t in ("show", "movie"):
+            self._library_cache[t] = None
+            try:
+                os.remove(self._library_cache_path(t))
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                logger.warning("could not remove the library cache (%s)", e)
+
+    async def _prune_library_cache(self, job: "Job", removed: list) -> None:
+        """After a live removal: titles (movies, or whole shows) that are no longer in Plex are dropped
+        from the cached Search list, so the grid doesn't offer something that's gone. Titles still in
+        Plex, and any title Plex couldn't be asked about, are left as they are."""
+        tops = set()
+        for o in removed:
+            it = o.item
+            if it is not None:
+                tops.add(int(it.grandparent_rating_key or it.rating_key) if it.type == "episode" else int(it.rating_key))
+        if not tops or not any(self._library_cache.get(t) for t in ("show", "movie")):
+            return
+
+        def _gone():
+            out = set()
+            plex = self.guarded_plex()
+            for rk in tops:
+                try:
+                    plex.item(rk, check_files=False)
+                except LookupError:
+                    out.add(str(rk))
+                except Exception as e:  # noqa: BLE001
+                    resp = getattr(e, "response", None)
+                    if getattr(resp, "status_code", None) == 404:
+                        out.add(str(rk))
+            return out
+
+        try:
+            gone = await asyncio.to_thread(_gone)
+        except Exception as e:  # noqa: BLE001
+            job.log(f"[LIBRARY] Could not update the Search list: {e}")
+            return
+        if not gone:
+            return
+        for t in ("show", "movie"):
+            c = self._library_cache.get(t)
+            if not c:
+                continue
+            before = len(c["items"])
+            c["items"] = [it for it in c["items"] if str(it.get("id")) not in gone]
+            if len(c["items"]) != before:
+                self._write_library_cache(t, c)
+                job.log(f"[LIBRARY] {before - len(c['items'])} title(s) left Plex; removed from the Search list.")
 
     # ── Safety core plumbing ──────────────────────────────────────────
 
@@ -372,7 +494,7 @@ class JobManager:
         # refresh_after_removal starts from REFRESH_ARR_AFTER_PURGE (default true); the Settings page
         # then overrides it for every device.
         return {**self.SETTINGS_DEFAULTS, "refresh_after_removal": bool(self.config.refresh_arr_after_purge),
-                "background_arr": True, "search_history_size": 20}
+                "background_arr": True, "search_history_size": 20, "library_cache_hours": 24}
 
     def get_settings(self) -> dict:
         defaults = self._settings_defaults()
@@ -397,6 +519,8 @@ class JobManager:
                     raise ValueError(f"{key} must be {type(default).__name__}")
                 if key == "search_history_size" and not 0 <= v <= 100:
                     raise ValueError("search_history_size must be between 0 and 100")
+                if key == "library_cache_hours" and not 0 <= v <= 168:
+                    raise ValueError("library_cache_hours must be between 0 and 168")
                 settings[key] = v
         path = self._settings_path()
         tmp = path + ".tmp"
@@ -841,6 +965,8 @@ class JobManager:
 
             removed = [o for o in result.outcomes if o.status == "deleted"]
             health_updates = await self._refresh_scan(job, removed) if removed and not dry_run else []
+            if removed and not dry_run:
+                await self._prune_library_cache(job, removed)
             arr_note = None
             # After every live removal (Plex + disk done), Radarr/Sonarr are asked to refresh the title so
             # they see the file is gone, as the TUI did. The "Re-download" switch only decides whether
@@ -1031,6 +1157,7 @@ class JobManager:
                             known = {(row["library"], int(row["rating_key"])):
                                      row_after_removal(check_box["check"], row, gone)}
                         updates = await self._refresh_scan(job, deleted, guard=guard, known=known)
+                        await self._prune_library_cache(job, deleted)
                         tally["fixed_titles"] += sum(1 for u in updates if not u["remaining"])
                     if result.aborted or any(o.status == "error" for o in result.outcomes):
                         stop_reason = result.abort_reason or f"{where}: a removal failed, stopped to be safe."
