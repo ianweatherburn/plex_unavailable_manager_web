@@ -99,8 +99,9 @@ async def _api_origin_guard(request: Request, call_next):
     """Refuse state-changing /api calls that didn't come from this app's own pages (always on)."""
     ok, why = api_request_allowed(request.method, request.url.path, request.headers)
     if not ok:
-        logger.warning("refused %s %s from %s: %s", request.method, request.url.path,
-                       request.client.host if request.client else "?", why)
+        logger.warning("refused %s %s from %s: %s (headers received: %s)", request.method, request.url.path,
+                       request.client.host if request.client else "?", why,
+                       ", ".join(sorted(request.headers.keys())))
         return JSONResponse({"ok": False, "error": f"Refused: {why}. Reload the app and try again."},
                             status_code=403)
     return await call_next(request)

@@ -394,9 +394,11 @@ subnet that overlaps the container's network is refused, as are public ranges; a
 feature off (logged at startup and shown under Settings → Access). WEATHERTOP itself, other containers
 and VPN clients reach the app from other addresses, so they still need the password.
 
-Always on, with or without this: state-changing API calls must come from the app's own pages (a custom
-request header, and browsers' `Sec-Fetch-Site: cross-site` is refused), so a website open in the same
-browser can't trigger a removal. Runs started without the password are recorded in the audit log as
+Always on, with or without this: state-changing API calls must come from the app's own pages, so a
+website open in the same browser can't trigger a removal. A call is refused when the browser marks it
+`Sec-Fetch-Site: cross-site` or `same-site` (the latter covers other apps on WEATHERTOP's other ports), or
+its `Origin` names another address; otherwise it needs one of: the app's `X-PUM-Request` header, a JSON
+`Content-Type`, or `Sec-Fetch-Site: same-origin`. A refusal is logged with the header names received. Runs started without the password are recorded in the audit log as
 `lan <ip>` instead of `web`. Removals still go through the review sheet and confirmation, and dry-run
 rules are unchanged.
 

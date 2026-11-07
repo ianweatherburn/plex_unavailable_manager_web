@@ -62,9 +62,23 @@ def test_bad_config_fails_closed():
 
 
 def test_api_guard():
-    ok = lambda m, p, **h: api_request_allowed(m, p, Headers({k.replace("_", "-"): v for k, v in h.items()}))[0]  # noqa: E731
+    def ok(m, p, **h):
+        return api_request_allowed(m, p, Headers({k.replace("_", "-"): v for k, v in h.items()}))[0]
+    J = {"content_type": "application/json"}
     assert ok("GET", "/api/status") and ok("POST", "/login")
-    assert ok("POST", "/api/remove", x_pum_request="1", sec_fetch_site="same-origin")
-    assert ok("POST", "/api/remove", x_pum_request="1")                       # older browsers send no Sec-Fetch-Site
-    assert not ok("POST", "/api/remove")                                       # plain form from another site
-    assert not ok("POST", "/api/remove", x_pum_request="1", sec_fetch_site="cross-site")
+    # accepted: any one signal
+    assert ok("POST", "/api/remove", x_pum_request="1")
+    assert ok("POST", "/api/remove", **J)                                     # header stripped by a blocker
+    assert ok("POST", "/api/remove", content_type="application/json; charset=utf-8")
+    assert ok("POST", "/api/remove", sec_fetch_site="same-origin")
+    assert ok("POST", "/api/remove", host="192.168.0.10:33400", origin="http://192.168.0.10:33400", **J)
+    assert ok("POST", "/api/remove", host="weathertop:33400", origin="http://weathertop:33400", sec_fetch_site="same-origin")
+    # refused
+    assert not ok("POST", "/api/remove")                                       # plain form, no signals
+    assert not ok("POST", "/api/remove", content_type="text/plain")
+    assert not ok("POST", "/api/remove", content_type="application/x-www-form-urlencoded")
+    assert not ok("POST", "/api/remove", sec_fetch_site="cross-site", x_pum_request="1", **J)
+    assert not ok("POST", "/api/remove", sec_fetch_site="same-site", **J)    # another app on WEATHERTOP
+    assert not ok("POST", "/api/remove", host="192.168.0.10:33400", origin="http://evil.example", **J)
+    assert not ok("POST", "/api/remove", host="192.168.0.10:33400", origin="http://192.168.0.10:8787", **J)
+    assert not ok("POST", "/api/remove", origin="null", **J)

@@ -173,16 +173,38 @@ class LanTrust:
                 f"names: {', '.join(self.hostnames) or 'IP addresses only'})")
 
 
+def _netloc(url: str) -> str:
+    u = (url or "").strip().lower()
+    if "://" in u:
+        u = u.split("://", 1)[1]
+    return u.split("/", 1)[0]
+
+
 def api_request_allowed(method: str, path: str, headers) -> Tuple[bool, str]:
     """Cross-site request guard for state-changing API calls (always on).
 
-    The app's own pages send the X-PUM-Request header; a form or link on another website can't add a
-    custom header without a CORS preflight, which this app never approves. Browsers also say where a
-    request came from (Sec-Fetch-Site); anything marked cross-site is refused."""
+    Refused outright when the browser says the request came from another site (Sec-Fetch-Site:
+    cross-site or same-site; "same-site" covers other apps on WEATHERTOP on other ports), or when an
+    Origin header names a different host than the one the app was opened on.
+
+    Otherwise accepted if it shows any one of: the app's X-PUM-Request header; a JSON Content-Type
+    (every UI call sends one; a plain HTML form on another site can't); or Sec-Fetch-Site: same-origin
+    (set by the browser itself). A malicious page can't produce any of these without a CORS
+    preflight, which this app never approves. Relying on the custom header alone was too brittle:
+    content blockers / privacy extensions can strip it, and a cached old page doesn't send it."""
     if method in ("GET", "HEAD", "OPTIONS") or not path.startswith("/api/"):
         return True, ""
-    if (headers.get("sec-fetch-site") or "").lower() == "cross-site":
-        return False, "cross-site request refused"
-    if headers.get(API_HEADER) != "1":
-        return False, "missing app request header"
-    return True, ""
+    site = (headers.get("sec-fetch-site") or "").lower()
+    if site in ("cross-site", "same-site"):
+        return False, f"request came from another site (Sec-Fetch-Site: {site})"
+    origin = headers.get("origin")
+    if origin and origin.lower() != "null":
+        hosts = {_netloc(headers.get("host", ""))} | {_netloc(h) for h in (headers.get("x-forwarded-host") or "").split(",") if h.strip()}
+        if _netloc(origin) not in hosts:
+            return False, f"Origin {origin} doesn't match this app's address"
+    elif origin and origin.lower() == "null":
+        return False, "Origin null (sandboxed or file page)"
+    ctype = (headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if headers.get(API_HEADER) == "1" or ctype == "application/json" or site == "same-origin":
+        return True, ""
+    return False, "no sign it came from the app's own page (no app header, JSON body or same-origin marker)"
