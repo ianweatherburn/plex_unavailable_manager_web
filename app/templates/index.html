@@ -321,7 +321,21 @@
           <span class="setting__title">Version</span>
           <span class="muted">{{ app_name }} {{ version }}</span>
         </span>
-        <form method="post" action="/logout"><button class="btn btn--quiet btn--sm" type="submit">Sign out</button></form>
+        {% if not access.lan %}<form method="post" action="/logout"><button class="btn btn--quiet btn--sm" type="submit">Sign out</button></form>{% endif %}
+      </div>
+      <div class="setting">
+        <span class="setting__text">
+          <span class="setting__title">Access</span>
+          {% if access.lan %}
+          <span class="muted">No password needed: this device ({{ access.ip }}) is on your home network ({{ access.networks | join(", ") }}). Anyone on that network can use the app, including removals.</span>
+          {% elif access.errors %}
+          <span class="muted">Signed in with the password. Home-network access is off because of a setting problem: {{ access.errors | join(" ") }}</span>
+          {% elif access.networks %}
+          <span class="muted">Signed in with the password. Devices on {{ access.networks | join(", ") }} can use the app without it; this one isn't covered: {{ access.why }}.</span>
+          {% else %}
+          <span class="muted">Signed in with the password. Password-free access from your home network is off (TRUSTED_NETWORKS in .env).</span>
+          {% endif %}
+        </span>
       </div>
     </section>
   </main>

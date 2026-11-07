@@ -376,3 +376,29 @@ every device, kept across restarts). It is read from Plex again when:
 A title that leaves Plex through this app (its last copy removed) is dropped from the list straight
 away. The count under the search bar says when the list was last read ("162 shows · updated 3 h ago").
 The cache only feeds the grid: every check and removal still reads Plex fresh.
+
+### Password-free access on the home network (optional)
+
+Set `TRUSTED_NETWORKS=192.168.0.0/24` (your LAN subnet) and devices on it open the app without the
+password. Off by default. A request is let in without the password only if:
+
+* it comes from an address in that subnet, other than the excluded ones (`TRUSTED_EXCLUDE`, default the
+  first address of each subnet, normally the router: with a port-forward, routers often relay internet
+  traffic so it appears to come from the router);
+* it has no proxy headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, …);
+* the address in the browser is an IP address or a name in `TRUSTED_HOSTNAMES`
+  (default `weathertop, weathertop.local, weathertop.lan`), which blocks DNS-rebinding attacks.
+
+`auto` isn't supported: on Docker's bridge network the container only sees Docker's own subnet. A
+subnet that overlaps the container's network is refused, as are public ranges; any mistake turns the
+feature off (logged at startup and shown under Settings → Access). WEATHERTOP itself, other containers
+and VPN clients reach the app from other addresses, so they still need the password.
+
+Always on, with or without this: state-changing API calls must come from the app's own pages (a custom
+request header, and browsers' `Sec-Fetch-Site: cross-site` is refused), so a website open in the same
+browser can't trigger a removal. Runs started without the password are recorded in the audit log as
+`lan <ip>` instead of `web`. Removals still go through the review sheet and confirmation, and dry-run
+rules are unchanged.
+
+Limitations: anyone on the subnet can remove media (guest Wi-Fi too, if it shares the subnet). Don't
+put the app behind a reverse proxy while this is on unless the proxy has its own login.

@@ -901,7 +901,7 @@ class JobManager:
 
     # ── Remove (job) ──────────────────────────────────────────────────
 
-    async def start_remove(self, payload: dict) -> dict:
+    async def start_remove(self, payload: dict, actor: str = "web") -> dict:
         if self.is_busy():
             return {"ok": False, "error": "Another operation is already running."}
         if self.safety_error or self.audit is None:
@@ -926,7 +926,7 @@ class JobManager:
         req = BatchRequest(selections=selections,
                            confirmed=bool(payload.get("confirmed")),
                            acknowledge_last_versions=bool(payload.get("acknowledge_last_versions")),
-                           actor="web", covered_by=covered)
+                           actor=actor, covered_by=covered)
         redownload = bool(payload.get("redownload")) and self.config.search_after_purge_mode != "off"
         # Per-run "Refresh Radarr/Sonarr" switch; missing = the Settings default.
         refresh = (self.get_settings()["refresh_after_removal"] if payload.get("refresh") is None
@@ -937,8 +937,14 @@ class JobManager:
 
         job = self.new_job("remove")
         self._active_job = job
+        self._log_access(job, actor)
         asyncio.ensure_future(self._run_remove(job, req, dry_run, redownload, refresh, background))
         return {"ok": True, "job_id": job.id, "count": len(selections), "dry_run": dry_run}
+
+    @staticmethod
+    def _log_access(job: "Job", actor: str) -> None:
+        if actor.startswith("lan "):
+            job.log(f"[ACCESS] Started from {actor[4:]} on the home network (no password; TRUSTED_NETWORKS).")
 
     async def _run_remove(self, job: "Job", req: BatchRequest, dry_run: bool, redownload: bool,
                           refresh: Optional[bool] = None, background: bool = False) -> None:
@@ -1037,7 +1043,7 @@ class JobManager:
                         left += 1
         return picked, left
 
-    async def start_bulk(self, payload: dict) -> dict:
+    async def start_bulk(self, payload: dict, actor: str = "web") -> dict:
         if self.is_busy():
             return {"ok": False, "error": "Another operation is already running."}
         if self.safety_error or self.audit is None:
@@ -1073,6 +1079,8 @@ class JobManager:
                       else bool(payload.get("background")))
         job = self.new_job("bulk")
         self._active_job = job
+        job.actor = actor
+        self._log_access(job, actor)
         asyncio.ensure_future(self._run_bulk(job, rows, dry_run, redownload, mode, refresh, background))
         return {"ok": True, "job_id": job.id, "titles": len(rows), "dry_run": dry_run, "mode": mode}
 
@@ -1118,7 +1126,7 @@ class JobManager:
                                   check_timeout=self.config.plex_check_timeout)
                     return ex.run(BatchRequest(selections=picked, confirmed=True,
                                                acknowledge_last_versions=(mode == "last"),
-                                               actor="web-bulk", covered_by=covered)), left
+                                               actor=f"{getattr(job, 'actor', 'web')}-bulk", covered_by=covered)), left
 
                 try:
                     result, left = await asyncio.to_thread(_one)

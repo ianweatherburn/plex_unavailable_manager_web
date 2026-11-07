@@ -36,6 +36,7 @@ from fastapi.templating import Jinja2Templates
 from core.config import Config
 from app.job_manager import JobManager
 from app import auth
+from app.lan_trust import LanTrust, api_request_allowed
 from app.version import __version__
 from core.safety.plex_guard import ForbiddenPlexRequest
 
@@ -60,6 +61,10 @@ for _line in config.startup_summary(__version__):
 
 manager = JobManager(config)
 
+# Optional password-free access from the home network (TRUSTED_NETWORKS); see app/lan_trust.py.
+lan = LanTrust.from_env()
+(logger.warning if lan.errors else logger.info)(lan.describe())
+
 app = FastAPI(title="Plex Unavailable Manager", docs_url=None, redoc_url=None)
 
 
@@ -72,8 +77,33 @@ templates = Jinja2Templates(directory=BASE_DIR / "templates")
 
 # ── Auth helpers ──────────────────────────────────────────────────────
 
+def _lan_trusted(request: Request) -> tuple[bool, str]:
+    return lan.check(request.client.host if request.client else None, request.headers)
+
+
 def _authed(request: Request) -> bool:
-    return auth.is_authenticated(request, config.session_secret)
+    return auth.is_authenticated(request, config.session_secret) or _lan_trusted(request)[0]
+
+
+def _actor(request: Request) -> str:
+    """Who started a run, for the audit log: "web" (signed in with the password) or
+    "lan 192.168.0.23" (home-network access without a password)."""
+    if auth.is_authenticated(request, config.session_secret):
+        return "web"
+    ok, ip = _lan_trusted(request)
+    return f"lan {ip}" if ok else "web"
+
+
+@app.middleware("http")
+async def _api_origin_guard(request: Request, call_next):
+    """Refuse state-changing /api calls that didn't come from this app's own pages (always on)."""
+    ok, why = api_request_allowed(request.method, request.url.path, request.headers)
+    if not ok:
+        logger.warning("refused %s %s from %s: %s", request.method, request.url.path,
+                       request.client.host if request.client else "?", why)
+        return JSONResponse({"ok": False, "error": f"Refused: {why}. Reload the app and try again."},
+                            status_code=403)
+    return await call_next(request)
 
 
 def _require_auth_json(request: Request):
@@ -148,7 +178,16 @@ async def index(request: Request):
         "plex_url": config.plex_url,
         "version": __version__,
         "app_name": config.app_name,
+        "access": _access_info(request),
     })
+
+
+def _access_info(request: Request) -> dict:
+    signed_in = auth.is_authenticated(request, config.session_secret)
+    ok, detail = _lan_trusted(request)
+    return {"signed_in": signed_in, "lan": ok and not signed_in, "ip": detail if ok else None,
+            "client": request.client.host if request.client else "?", "why": None if ok else detail,
+            "networks": [str(n) for n in lan.networks], "errors": lan.errors}
 
 
 # ── Status ────────────────────────────────────────────────────────────
@@ -235,7 +274,7 @@ async def remove(request: Request, payload: dict = Body(...)):
     guard = _require_auth_json(request)
     if guard:
         return guard
-    result = await manager.start_remove(payload)
+    result = await manager.start_remove(payload, actor=_actor(request))
     return JSONResponse(result, status_code=200 if result.get("ok") else 409)
 
 
@@ -350,7 +389,7 @@ async def health_fix(request: Request, payload: dict = Body(...)):
     guard = _require_auth_json(request)
     if guard:
         return guard
-    result = await manager.start_bulk(payload)
+    result = await manager.start_bulk(payload, actor=_actor(request))
     return JSONResponse(result, status_code=200 if result.get("ok") else 409)
 
 

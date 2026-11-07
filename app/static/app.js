@@ -61,7 +61,7 @@
 
   async function api(path, body) {
     const opts = body === undefined ? {} : {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+      method: "POST", headers: { "Content-Type": "application/json", "X-PUM-Request": "1" }, body: JSON.stringify(body) };
     const r = await fetch(path, opts);
     if (r.status === 401) { location.href = "/login"; throw new Error("Signed out"); }
     let data = {};
