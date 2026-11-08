@@ -172,7 +172,10 @@ a:hover { color: var(--accent-hi); }
 .badge { font-size: 10px; font-weight: 800; letter-spacing: .04em; padding: 2px 5px; border-radius: 4px;
   background: rgba(0,0,0,.72); color: #fff; }
 .poster__fallback { padding: 8px; font-size: 12px; font-weight: 700; line-height: 1.15; color: rgba(255,255,255,.9); }
-.poster-card:hover .poster { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* Hover outline only where there is a real pointer: on iPhone a :hover change can eat the first tap. */
+@media (hover: hover) { .poster-card:hover .poster { outline: 2px solid var(--accent); outline-offset: 2px; } }
+.poster-card:focus-visible .poster { outline: 2px solid var(--accent); outline-offset: 2px; }
+.poster-card { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
 .poster-card__title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .poster-card__meta { font-size: 12px; color: var(--muted); margin-top: -4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .grid-sentinel { height: 1px; }

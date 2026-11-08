@@ -89,6 +89,38 @@
     return `<div class="${cls}">${img}</div>`;
   }
 
+  // Taps that count on the first try. iOS Safari skips the click (treats the tap as a "hover") when
+  // anything visible changes while the finger is down, which happens right after a search: the
+  // keyboard closes, the page grows, more posters load and images arrive. So on touch screens the
+  // action runs when the finger lifts, if it was a tap (not a scroll, not a tap that just stops a
+  // moving scroll); the click that may follow is ignored. Mouse and keyboard keep using click.
+  let lastScroll = 0;
+  window.addEventListener("scroll", () => { lastScroll = Date.now(); }, { passive: true });
+  function onTap(root, selector, fn) {
+    let start = null, handledAt = 0;
+    root.addEventListener("pointerdown", (e) => {
+      const el = e.pointerType !== "mouse" && e.isPrimary ? e.target.closest(selector) : null;
+      start = el && root.contains(el)
+        ? { el, x: e.clientX, y: e.clientY, t: Date.now(), y0: window.scrollY, scrolling: Date.now() - lastScroll < 120 }
+        : null;
+    });
+    root.addEventListener("pointercancel", () => { start = null; });   // the browser took it as a scroll
+    root.addEventListener("pointerup", (e) => {
+      const s = start; start = null;
+      if (!s || e.pointerType === "mouse" || s.scrolling) return;
+      const moved = Math.hypot(e.clientX - s.x, e.clientY - s.y) > 10 || Math.abs(window.scrollY - s.y0) > 10;
+      if (moved || Date.now() - s.t > 800 || !s.el.isConnected) return;
+      handledAt = Date.now();
+      fn(s.el, e);
+    });
+    root.addEventListener("click", (e) => {
+      const el = e.target.closest(selector);
+      if (!el || !root.contains(el)) return;
+      if (Date.now() - handledAt < 800) { e.preventDefault(); return; }   // already done on finger-lift
+      fn(el, e);
+    });
+  }
+
   // ── Navigation ─────────────────────────────────────────────────────
   const VIEWS = ["library", "item", "progress", "health", "activity", "settings"];
   function show(view) {
@@ -439,9 +471,7 @@
     }).join(""));
     state.rendered += next.length;
   }
-  $("#poster-grid").addEventListener("click", (e) => {
-    const card = e.target.closest(".poster-card");
-    if (!card) return;
+  onTap($("#poster-grid"), ".poster-card", (card) => {
     if (searchBox.value.trim()) rememberSearch(searchBox.value);
     location.hash = `#item/${card.dataset.key}`;
   });
