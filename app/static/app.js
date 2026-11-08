@@ -854,6 +854,9 @@
     $(`#${pre}-refresh-title`).textContent = `Refresh ${name}`;
     $(`#${pre}-refresh-sub`).textContent = locked ? "Part of re-downloading"
       : `Tell ${name} the file is gone (once per title, after removal)`;
+    if (pre === "rv" && state.rvGoodOnly && !anyArr) {
+      $("#rv-bg-sub").textContent = `Off because a good copy stays for every file; ${name} won't be contacted`;
+    }
   }
   function initRefresh(pre, name) {
     const rf = $(`#${pre}-refresh`);
@@ -910,6 +913,16 @@
       + (multiLib() ? " · each library uses its own instance" : "");
 
     initRefresh("rv", arrName());
+    // "Fix automatically" where every removal leaves a good copy: nothing changes for Radarr/Sonarr
+    // that needs a request, so both switches start off (they can still be turned on). If any
+    // removal leaves no good copy, the Settings defaults apply as usual.
+    state.rvGoodOnly = !!auto && leave.length === 0 && keep.length > 0;
+    if (state.rvGoodOnly) {
+      $("#rv-redownload").checked = false;
+      delete $("#rv-refresh").dataset.user;   // don't restore the "on" it was locked to
+      $("#rv-refresh").checked = false;
+      syncRefresh("rv", arrName());
+    }
     const ack = $("#rv-ack");
     ack.checked = false;
     $("#rv-ack-row").hidden = leave.length === 0;
