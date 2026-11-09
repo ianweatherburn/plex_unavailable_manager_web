@@ -913,16 +913,17 @@
       + (multiLib() ? " · each library uses its own instance" : "");
 
     initRefresh("rv", arrName());
-    // "Fix automatically" where every removal leaves a good copy: nothing changes for Radarr/Sonarr
-    // that needs a request, so both switches start off (they can still be turned on). If any
-    // removal leaves no good copy, the Settings defaults apply as usual.
-    state.rvGoodOnly = !!auto && leave.length === 0 && keep.length > 0;
-    if (state.rvGoodOnly) {
-      $("#rv-redownload").checked = false;
-      delete $("#rv-refresh").dataset.user;   // don't restore the "on" it was locked to
-      $("#rv-refresh").checked = false;
-      syncRefresh("rv", arrName());
-    }
+    // Starting positions on an item's review sheet (Fix automatically or Review) follow what is being
+    // removed, not the Settings defaults (those apply to the Health bulk runs):
+    //   every removal leaves a good copy -> Refresh and Re-download start OFF (nothing to tell Radarr/Sonarr);
+    //   any removal leaves no good copy  -> both start ON (refresh, then fetch it again).
+    // Either way the switches can be changed before confirming.
+    state.rvGoodOnly = leave.length === 0 && keep.length > 0;
+    const arrOn = leave.length > 0;
+    $("#rv-redownload").checked = arrOn && searchMode !== "off";
+    delete $("#rv-refresh").dataset.user;     // don't restore a position it was locked to
+    $("#rv-refresh").checked = arrOn;
+    syncRefresh("rv", arrName());
     const ack = $("#rv-ack");
     ack.checked = false;
     $("#rv-ack-row").hidden = leave.length === 0;
