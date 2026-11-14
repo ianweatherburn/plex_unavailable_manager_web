@@ -196,6 +196,10 @@ a:hover { color: var(--accent-hi); }
 .item-body { padding: 58px 16px 120px; max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
 .item-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .item-actions .btn { padding: 0 10px; font-size: 14px; white-space: nowrap; }
+/* "Return to Search" is desktop only: phones use the hero "<" and the Search tab. */
+.item-actions__return { display: none; }
+.kbd { font-family: var(--sans); font-size: 11px; font-weight: 600; line-height: 1; padding: 3px 5px;
+  border-radius: 5px; border: 1px solid var(--line); border-bottom-width: 2px; background: var(--bg); color: var(--muted); }
 .check-status { margin: -4px 0 0; font-size: 13px; min-height: 18px; }
 .check-status--bad { color: var(--bad-text); }
 .attention-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }
@@ -372,6 +376,8 @@ a:hover { color: var(--accent-hi); }
   .view--item { padding: 0; }
   .poster-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 22px 18px; }
   .hero { height: 260px; }
+  .item-actions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .item-actions .item-actions__return { display: inline-flex; }
   .select-bar { bottom: 20px; }
   .toast { bottom: 24px; }
   .sheet { margin: auto; }

@@ -135,9 +135,15 @@
     const h = location.hash.replace(/^#/, "") || "library";
     const [view, arg] = h.split("/");
     if (view === "item" && arg) {
-      const back = $(".hero__back");
-      back.dataset.nav = state.origin === "health" ? "health" : "library";
-      back.setAttribute("aria-label", state.origin === "health" ? "Back to Health" : "Back to Search");
+      // The hero "<", the desktop "Return to …" button and Esc all go to the same place:
+      // Search, or Health when the title was opened from the Health list.
+      const dest = state.origin === "health" ? "health" : "library";
+      const name = dest === "health" ? "Health" : "Search";
+      const back = $(".hero__back"), ret = $("#btn-return");
+      back.dataset.nav = ret.dataset.nav = dest;
+      back.setAttribute("aria-label", `Back to ${name}`);
+      $("#btn-return-text").textContent = `Return to ${name}`;
+      ret.title = `Return to ${name} (Esc)`;
       show("item");
       if (state.itemKey !== arg || !state.item) openItem(arg);
     } else if (view === "progress") {
@@ -161,6 +167,16 @@
   document.addEventListener("click", (e) => {
     const nav = e.target.closest("[data-nav]");
     if (nav && nav.tagName !== "A") { location.hash = "#" + nav.dataset.nav; }
+  });
+  // Esc on a title's screen goes back (same target as the "<" button). Ignored while a sheet is open
+  // (Esc closes the sheet instead), while typing in a field, or with a modifier key held.
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if ($("#view-item").hidden || document.querySelector("dialog[open]")) return;
+    if (e.target.closest && e.target.closest("input, textarea, select, [contenteditable]")) return;
+    e.preventDefault();
+    location.hash = "#" + ($("#btn-return").dataset.nav || "library");
   });
 
   // ── Practice mode ──────────────────────────────────────────────────
