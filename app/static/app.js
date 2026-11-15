@@ -131,9 +131,11 @@
     window.scrollTo(0, 0);
   }
 
+  let leaving = 0;                     // one back per gesture/tap, even if two fire close together
   function route() {
     const h = location.hash.replace(/^#/, "") || "library";
     const [view, arg] = h.split("/");
+    if (view !== "item") leaving = 0;     // left the title: the next "<"/Esc/swipe counts again
     if (view === "item" && arg) {
       // The hero "<", the desktop "Return to …" button and Esc all go to the same place:
       // Search, or Health when the title was opened from the Health list.
@@ -163,10 +165,39 @@
       if (!state.lib[state.type]) loadLibrary(); else checkLibrary();
     }
   }
-  window.addEventListener("hashchange", route);
+  // ── History ──
+  // Every in-app move goes through go(): pushState (never a page load) + route(). Each entry records
+  // the screen it was opened from, so leaving a title can step back over its own entry instead of
+  // stacking a new "#library" on top. That keeps the history a clean Search -> title -> Search, so
+  // the iPhone's own back swipe from a title always lands on Search (it used to walk back through
+  // older copies of the same title, sometimes via a white, reloading page).
+  const hereHash = () => location.hash || "#library";
+  function go(hash, replace = false) {
+    if (!replace && hash === hereHash()) { route(); return; }
+    const entry = { pum: hash, from: replace ? history.state?.from ?? null : hereHash() };
+    history[replace ? "replaceState" : "pushState"](entry, "", hash);
+    route();
+  }
+  // Leave a title for where it was opened from (Search or Health): `<`, Return, Esc, swipe.
+  function leaveItem() {
+    if ($("#view-item").hidden || document.querySelector("dialog[open]") || !location.hash.startsWith("#item/")) return;
+    if (Date.now() - leaving < 600) return;
+    leaving = Date.now();
+    const dest = "#" + ($("#btn-return").dataset.nav || "library");
+    if (history.state?.pum === location.hash && history.state.from === dest) history.back();
+    else go(dest, true);
+  }
+  // Back/forward (buttons, swipes) fire popstate, and hashchange too when the hash differs: route once.
+  let popped = false;
+  window.addEventListener("popstate", () => { popped = true; setTimeout(() => { popped = false; }, 0); route(); });
+  window.addEventListener("hashchange", () => { if (!popped) route(); });
   document.addEventListener("click", (e) => {
-    const nav = e.target.closest("[data-nav]");
-    if (nav && nav.tagName !== "A") { location.hash = "#" + nav.dataset.nav; }
+    if (e.defaultPrevented || e.button > 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const nav = e.target.closest("[data-nav], a[href^='#']");
+    if (!nav) return;
+    if (nav.tagName === "A") e.preventDefault();      // no fragment navigation: go() owns history
+    if (nav.matches(".hero__back, #btn-return")) { leaveItem(); return; }
+    go(nav.getAttribute("href") || "#" + nav.dataset.nav);
   });
   // Esc on a title's screen goes back (same target as the "<" button). Ignored while a sheet is open
   // (Esc closes the sheet instead), while typing in a field, or with a modifier key held.
@@ -176,7 +207,7 @@
     if ($("#view-item").hidden || document.querySelector("dialog[open]")) return;
     if (e.target.closest && e.target.closest("input, textarea, select, [contenteditable]")) return;
     e.preventDefault();
-    location.hash = "#" + ($("#btn-return").dataset.nav || "library");
+    leaveItem();
   });
 
   // Swipe back on a title's screen (same target as "<"). The app runs as a home-screen / standalone
@@ -185,10 +216,7 @@
   // to the right on a trackpad. Swipes that start in a sideways-scrolling row (season chips) are left
   // to that row. In a normal browser tab, if the browser's own back swipe already left the title's
   // screen, nothing more happens.
-  function goBackFromItem() {
-    if ($("#view-item").hidden || document.querySelector("dialog[open]") || !location.hash.startsWith("#item/")) return;
-    location.hash = "#" + ($("#btn-return").dataset.nav || "library");
-  }
+  const goBackFromItem = leaveItem;
   function inSideScroller(el) {
     for (let n = el; n && n !== document.body; n = n.parentElement) {
       if (n.scrollWidth > n.clientWidth + 2 && /(auto|scroll)/.test(getComputedStyle(n).overflowX)) return true;
@@ -200,7 +228,7 @@
     let t = null;
     view.addEventListener("touchstart", (e) => {
       t = e.touches.length === 1 && !inSideScroller(e.target)
-        ? { x: e.touches[0].clientX, y: e.touches[0].clientY, at: Date.now() } : null;
+        ? { x: e.touches[0].clientX, y: e.touches[0].clientY, at: Date.now(), hash: location.hash } : null;
     }, { passive: true });
     view.addEventListener("touchmove", (e) => {
       if (!t) return;
@@ -211,7 +239,10 @@
       const s = t; t = null;
       if (!s || !e.changedTouches.length) return;
       const dx = e.changedTouches[0].clientX - s.x, dy = e.changedTouches[0].clientY - s.y;
-      if (dx >= 80 && Math.abs(dx) >= 2 * Math.abs(dy) && Date.now() - s.at < 1000) goBackFromItem();
+      if (!(dx >= 80 && Math.abs(dx) >= 2 * Math.abs(dy) && Date.now() - s.at < 1000)) return;
+      // The browser may do its own back for the same swipe (iOS edge swipe, Chrome on Android): give it
+      // a moment and only step back if it didn't, or the swipe would go back twice and leave the app.
+      setTimeout(() => { if (location.hash === s.hash) goBackFromItem(); }, 350);
     });
     view.addEventListener("touchcancel", () => { t = null; });
 
@@ -538,7 +569,7 @@
   }
   onTap($("#poster-grid"), ".poster-card", (card) => {
     if (searchBox.value.trim()) rememberSearch(searchBox.value);
-    location.hash = `#item/${card.dataset.key}`;
+    go(`#item/${card.dataset.key}`);
   });
   new IntersectionObserver((entries) => {
     if (entries.some((e) => e.isIntersecting) && state.rendered < state.filtered.length) renderMore();
@@ -1054,7 +1085,7 @@
       ids.slice(0, Math.max(0, ids.length - 5)).forEach((id) => delete all[id]);
       store.set(LABELS_KEY, all);
       beginProgress(r.job_id, labels);
-      location.hash = "#progress";
+      go("#progress");
       followJob(r.job_id, 0);
     } catch (e) {
       toast(e.message, true);
@@ -1262,21 +1293,21 @@
   // Straight back to the library with an empty, focused search box, ready for the next title.
   // Done synchronously inside the tap so iOS will open the keyboard.
   $("#btn-prog-next").addEventListener("click", () => {
-    if (state.progress?.fromHealth) { state.item = null; state.itemKey = null; location.hash = "#health"; return; }
+    if (state.progress?.fromHealth) { state.item = null; state.itemKey = null; go("#health"); return; }
     searchBox.value = "";
     onSearch(true);
     state.item = null;
     state.itemKey = null;
     show("library");
     if (!state.lib[state.type]) loadLibrary();
-    history.pushState(null, "", "#library");
+    history.pushState({ pum: "#library", from: hereHash() }, "", "#library");
     searchBox.focus();
   });
   $("#btn-prog-back").addEventListener("click", () => {
     const key = state.progress?.labels.itemKey;
-    if (!key) { location.hash = "#library"; return; }
+    if (!key) { go("#library"); return; }
     state.item = null;              // force a fresh check
-    if (location.hash === `#item/${key}`) route(); else location.hash = `#item/${key}`;
+    if (location.hash === `#item/${key}`) route(); else go(`#item/${key}`);
   });
 
 
@@ -1689,7 +1720,7 @@
   });
   $("#health-list").addEventListener("click", (e) => {
     const b = e.target.closest("[data-hkey]");
-    if (b) { state.origin = "health"; location.hash = `#item/${b.dataset.hkey}`; }
+    if (b) { state.origin = "health"; go(`#item/${b.dataset.hkey}`); }
   });
 
   // ── Activity ───────────────────────────────────────────────────────
@@ -2043,7 +2074,7 @@
   // Connected: the pill opens Settings (full details live there; the hover title shows them too).
   // Offline: it retries the connection.
   $("#conn-pill").addEventListener("click", () => {
-    if (lastStatus && !lastStatus.connected) reconnect(); else location.hash = "#settings";
+    if (lastStatus && !lastStatus.connected) reconnect(); else go("#settings");
   });
 
   // Follow a remove job this page did not start (reload, or iOS dropped the tab).
@@ -2054,7 +2085,7 @@
     try {
       const labels = store.get(LABELS_KEY, {})[job.id] || { title: "", items: [], redownload: false, dryRun: false };
       beginProgress(job.id, labels);
-      if (location.hash !== "#progress") location.hash = "#progress";
+      if (location.hash !== "#progress") go("#progress");
       const following = followJob(job.id, 0);
       attaching = false;
       await following;
@@ -2078,7 +2109,7 @@
       if (state.progress || state.streamJobId) return;
       if (st.job && st.job.kind === "remove") { await attachJob(st.job); return; }
     } catch (_) { /* fall through */ }
-    if (location.hash === "#progress" && !state.progress) history.replaceState(null, "", "#library"), route();
+    if (location.hash === "#progress" && !state.progress) history.replaceState({ pum: "#library", from: null }, "", "#library"), route();
   }
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
@@ -2093,6 +2124,13 @@
   syncSort();
   applyPractice();
   renderTypeChips();
+  if (!history.state?.pum) {
+    const h = hereHash();
+    if (h.startsWith("#item/")) {
+      history.replaceState({ pum: "#library", from: null }, "", "#library");
+      history.pushState({ pum: h, from: "#library" }, "", h);
+    } else history.replaceState({ pum: h, from: null }, "", h);
+  }
   route();
   refreshStatus();
   loadSettings();
