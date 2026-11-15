@@ -179,6 +179,55 @@
     location.hash = "#" + ($("#btn-return").dataset.nav || "library");
   });
 
+  // Swipe back on a title's screen (same target as "<"). The app runs as a home-screen / standalone
+  // web app, where neither iOS nor a desktop web-app window offers the browser's own back swipe, so
+  // the app recognises it itself: a finger swipe to the right on touch screens, or a two-finger swipe
+  // to the right on a trackpad. Swipes that start in a sideways-scrolling row (season chips) are left
+  // to that row. In a normal browser tab, if the browser's own back swipe already left the title's
+  // screen, nothing more happens.
+  function goBackFromItem() {
+    if ($("#view-item").hidden || document.querySelector("dialog[open]") || !location.hash.startsWith("#item/")) return;
+    location.hash = "#" + ($("#btn-return").dataset.nav || "library");
+  }
+  function inSideScroller(el) {
+    for (let n = el; n && n !== document.body; n = n.parentElement) {
+      if (n.scrollWidth > n.clientWidth + 2 && /(auto|scroll)/.test(getComputedStyle(n).overflowX)) return true;
+    }
+    return false;
+  }
+  (function swipeBack() {
+    const view = $("#view-item");
+    let t = null;
+    view.addEventListener("touchstart", (e) => {
+      t = e.touches.length === 1 && !inSideScroller(e.target)
+        ? { x: e.touches[0].clientX, y: e.touches[0].clientY, at: Date.now() } : null;
+    }, { passive: true });
+    view.addEventListener("touchmove", (e) => {
+      if (!t) return;
+      const dx = e.touches[0].clientX - t.x, dy = e.touches[0].clientY - t.y;
+      if (Math.abs(dy) > 30 && Math.abs(dy) > Math.abs(dx)) t = null;      // it's a vertical scroll
+    }, { passive: true });
+    view.addEventListener("touchend", (e) => {
+      const s = t; t = null;
+      if (!s || !e.changedTouches.length) return;
+      const dx = e.changedTouches[0].clientX - s.x, dy = e.changedTouches[0].clientY - s.y;
+      if (dx >= 80 && Math.abs(dx) >= 2 * Math.abs(dy) && Date.now() - s.at < 1000) goBackFromItem();
+    });
+    view.addEventListener("touchcancel", () => { t = null; });
+
+    // Trackpad: horizontal wheel events from one gesture (momentum included) arrive in a burst;
+    // fire once per burst, after enough sideways travel to the right.
+    let sum = 0, fired = false, idle = null;
+    window.addEventListener("wheel", (e) => {
+      if (view.hidden || e.ctrlKey || Math.abs(e.deltaX) <= Math.abs(e.deltaY) || inSideScroller(e.target)) return;
+      e.preventDefault();                      // stop the browser's own back swipe doing it twice
+      clearTimeout(idle);
+      idle = setTimeout(() => { sum = 0; fired = false; }, 300);
+      sum += e.deltaX;
+      if (!fired && sum <= -120) { fired = true; goBackFromItem(); }
+    }, { passive: false });
+  })();
+
   // ── Practice mode ──────────────────────────────────────────────────
   function applyPractice() {
     $("#mode-banner").hidden = !state.practice;
@@ -298,7 +347,7 @@
     const apply = () => { state.query = searchBox.value.trim(); state.queryKey = searchKey(state.query); renderGrid(); };
     immediate ? apply() : (searchTimer = setTimeout(apply, 150));
   }
-  searchBox.addEventListener("input", () => onSearch());
+  searchBox.addEventListener("input", () => { closeHistory(); onSearch(); });   // typing hides Recent searches
   searchBox.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !$("#search-history").hidden) { closeHistory(); return; }
     if (e.key === "Escape" && searchBox.value) { searchBox.value = ""; onSearch(true); }
