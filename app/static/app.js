@@ -585,6 +585,40 @@
     return null;
   }
 
+  // Tap (or click / Enter) the title on a title's screen to copy it, as in Ian's other tools.
+  // navigator.clipboard only exists on HTTPS/localhost; over plain http on the LAN it falls back to
+  // a hidden textarea + execCommand("copy"), which must run synchronously inside the tap (iOS).
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text).then(() => true, () => false);
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;top:0;left:0;opacity:0;font-size:16px";   // 16px: no iOS zoom
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
+    ta.remove();
+    return Promise.resolve(ok);
+  }
+  const itemTitleEl = $("#item-title");
+  let copiedTimer = null;
+  async function copyItemTitle() {
+    const text = itemTitleEl.textContent.trim();
+    if (!text) return;
+    const ok = await copyText(text);
+    if (!ok) { toast("Couldn't copy the title", true); return; }
+    toast(`Copied “${text}”`);
+    itemTitleEl.classList.add("is-copied");
+    clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => itemTitleEl.classList.remove("is-copied"), 1200);
+  }
+  itemTitleEl.addEventListener("click", copyItemTitle);
+  itemTitleEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); copyItemTitle(); }
+  });
+
   function renderHero(info) {
     $("#item-title").textContent = info.title || "";
     const meta = [info.year, info.seasons ? plural(info.seasons, "season") : null, info.library].filter(Boolean);

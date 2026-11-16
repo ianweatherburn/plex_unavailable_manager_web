@@ -192,6 +192,12 @@ a:hover { color: var(--accent-hi); }
 .poster--hero { width: 92px; flex-shrink: 0; border: 2px solid var(--bg); }
 .hero__text { display: flex; flex-direction: column; gap: 4px; padding-bottom: 50px; min-width: 0; }
 .hero__text .h2 { color: #fff; }
+/* Tap the title to copy it */
+.copy-title { cursor: pointer; -webkit-tap-highlight-color: transparent; -webkit-user-select: none; user-select: none;
+  border-radius: 6px; transition: color .15s; overflow-wrap: anywhere; }
+.copy-title:hover { text-decoration: underline dotted rgba(255,255,255,.55); text-underline-offset: 5px; }
+.copy-title:active { opacity: .75; }
+.hero__text .copy-title.is-copied { color: var(--accent-text); }
 .hero__meta { font-size: 13px; color: #d5d9dd; }
 .item-body { padding: 58px 16px 120px; max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
 .item-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
