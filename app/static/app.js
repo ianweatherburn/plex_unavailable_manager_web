@@ -166,13 +166,13 @@
     }
   }
   // ── History ──
-  // Every in-app move goes through go(): pushState (never a page load) + route(). Each entry records
+  // Every in-app move goes through navTo(): pushState (never a page load) + route(). Each entry records
   // the screen it was opened from, so leaving a title can step back over its own entry instead of
   // stacking a new "#library" on top. That keeps the history a clean Search -> title -> Search, so
   // the iPhone's own back swipe from a title always lands on Search (it used to walk back through
   // older copies of the same title, sometimes via a white, reloading page).
   const hereHash = () => location.hash || "#library";
-  function go(hash, replace = false) {
+  function navTo(hash, replace = false) {
     if (!replace && hash === hereHash()) { route(); return; }
     const entry = { pum: hash, from: replace ? history.state?.from ?? null : hereHash() };
     history[replace ? "replaceState" : "pushState"](entry, "", hash);
@@ -185,7 +185,7 @@
     leaving = Date.now();
     const dest = "#" + ($("#btn-return").dataset.nav || "library");
     if (history.state?.pum === location.hash && history.state.from === dest) history.back();
-    else go(dest, true);
+    else navTo(dest, true);
   }
   // Back/forward (buttons, swipes) fire popstate, and hashchange too when the hash differs: route once.
   let popped = false;
@@ -195,9 +195,9 @@
     if (e.defaultPrevented || e.button > 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     const nav = e.target.closest("[data-nav], a[href^='#']");
     if (!nav) return;
-    if (nav.tagName === "A") e.preventDefault();      // no fragment navigation: go() owns history
+    if (nav.tagName === "A") e.preventDefault();      // no fragment navigation: navTo() owns history
     if (nav.matches(".hero__back, #btn-return")) { leaveItem(); return; }
-    go(nav.getAttribute("href") || "#" + nav.dataset.nav);
+    navTo(nav.getAttribute("href") || "#" + nav.dataset.nav);
   });
   // Esc on a title's screen goes back (same target as the "<" button). Ignored while a sheet is open
   // (Esc closes the sheet instead), while typing in a field, or with a modifier key held.
@@ -569,7 +569,7 @@
   }
   onTap($("#poster-grid"), ".poster-card", (card) => {
     if (searchBox.value.trim()) rememberSearch(searchBox.value);
-    go(`#item/${card.dataset.key}`);
+    navTo(`#item/${card.dataset.key}`);
   });
   new IntersectionObserver((entries) => {
     if (entries.some((e) => e.isIntersecting) && state.rendered < state.filtered.length) renderMore();
@@ -1119,7 +1119,7 @@
       ids.slice(0, Math.max(0, ids.length - 5)).forEach((id) => delete all[id]);
       store.set(LABELS_KEY, all);
       beginProgress(r.job_id, labels);
-      go("#progress");
+      navTo("#progress");
       followJob(r.job_id, 0);
     } catch (e) {
       toast(e.message, true);
@@ -1183,6 +1183,15 @@
       box.className = "prog-arr";
       const what = `${p.labels.arrName || "Radarr/Sonarr"} ${p.labels.redownload ? "refresh and re-download" : "refresh"}`;
       box.innerHTML = `<span class="step__dot"></span><span>${esc(what)} runs once the removals are done${any ? "…" : ""}</span>`;
+      return;
+    }
+    if (!used.length) {
+      // Finished with no Radarr/Sonarr step in the stream: it was queued to run in the background
+      // (or skipped). Used to crash here reading used[0], which stopped the last redraw of the screen.
+      const what = `${p.labels.arrName || "Radarr/Sonarr"} ${p.labels.redownload ? "refresh and re-download" : "refresh"}`;
+      box.hidden = false;
+      box.className = "prog-arr";
+      box.innerHTML = `<span class="step__dot"></span><span>${esc(what)} is queued and runs on its own · <a href="#activity" data-nav="activity">follow it in Activity</a></span>`;
       return;
     }
     const active = used.filter((s) => s.state === "active");
@@ -1327,7 +1336,7 @@
   // Straight back to the library with an empty, focused search box, ready for the next title.
   // Done synchronously inside the tap so iOS will open the keyboard.
   $("#btn-prog-next").addEventListener("click", () => {
-    if (state.progress?.fromHealth) { state.item = null; state.itemKey = null; go("#health"); return; }
+    if (state.progress?.fromHealth) { state.item = null; state.itemKey = null; navTo("#health"); return; }
     searchBox.value = "";
     onSearch(true);
     state.item = null;
@@ -1339,9 +1348,9 @@
   });
   $("#btn-prog-back").addEventListener("click", () => {
     const key = state.progress?.labels.itemKey;
-    if (!key) { go("#library"); return; }
+    if (!key) { navTo("#library"); return; }
     state.item = null;              // force a fresh check
-    if (location.hash === `#item/${key}`) route(); else go(`#item/${key}`);
+    if (location.hash === `#item/${key}`) route(); else navTo(`#item/${key}`);
   });
 
 
@@ -1754,7 +1763,7 @@
   });
   $("#health-list").addEventListener("click", (e) => {
     const b = e.target.closest("[data-hkey]");
-    if (b) { state.origin = "health"; go(`#item/${b.dataset.hkey}`); }
+    if (b) { state.origin = "health"; navTo(`#item/${b.dataset.hkey}`); }
   });
 
   // ── Activity ───────────────────────────────────────────────────────
@@ -2108,7 +2117,7 @@
   // Connected: the pill opens Settings (full details live there; the hover title shows them too).
   // Offline: it retries the connection.
   $("#conn-pill").addEventListener("click", () => {
-    if (lastStatus && !lastStatus.connected) reconnect(); else go("#settings");
+    if (lastStatus && !lastStatus.connected) reconnect(); else navTo("#settings");
   });
 
   // Follow a remove job this page did not start (reload, or iOS dropped the tab).
@@ -2119,7 +2128,7 @@
     try {
       const labels = store.get(LABELS_KEY, {})[job.id] || { title: "", items: [], redownload: false, dryRun: false };
       beginProgress(job.id, labels);
-      if (location.hash !== "#progress") go("#progress");
+      if (location.hash !== "#progress") navTo("#progress");
       const following = followJob(job.id, 0);
       attaching = false;
       await following;
