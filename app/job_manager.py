@@ -332,13 +332,22 @@ class JobManager:
         items: List[dict] = []
         for section in sections:
             try:
-                section_items = await asyncio.to_thread(section.all)
+                section_items = await asyncio.to_thread(_section_items, section, media_type)
             except Exception as e:
                 return {"ok": False, "error": f"Failed to load items from '{section.title}': {e}"}
-            items.extend(library_item(obj, section.title, media_type) for obj in section_items)
+            rows = [library_item(obj, section.title, media_type) for obj in section_items]
+            if media_type == "show":
+                try:
+                    dates = await asyncio.to_thread(_recent_episode_dates, section)
+                except Exception as e:      # the grid still works; only this sort falls back
+                    logger.warning("could not read recent episodes for '%s' (%s)", section.title, e)
+                    dates = {}
+                apply_last_episode_dates(rows, dates)
+            items.extend(rows)
         items.sort(key=lambda x: x["sort_key"])
         return {
             "ok": True,
+            "schema": LIBRARY_CACHE_SCHEMA,
             "media_type": media_type,
             "allowed": list(allowed),
             "cached_at": time.time(),
@@ -353,6 +362,8 @@ class JobManager:
     def _library_cache_fresh(self, cached: dict, allowed: List[str]) -> bool:
         hours = self.get_settings().get("library_cache_hours", 24)
         if hours <= 0 or cached.get("allowed") != list(allowed):
+            return False
+        if cached.get("schema") != LIBRARY_CACHE_SCHEMA:     # older list without newer fields
             return False
         age = time.time() - float(cached.get("cached_at") or 0)
         return 0 <= age < hours * 3600
@@ -1934,6 +1945,65 @@ def library_item(obj, library_name: str, media_type: str) -> dict:
         "released": _raw(obj, "originallyAvailableAt") or None,
         "added_at": int(_raw(obj, "addedAt")) if str(_raw(obj, "addedAt") or "").isdigit() else None,
     }
+
+
+# Bump when the cached Search list gains fields, so lists saved by an older version are re-read.
+# 2: shows carry last_episode_at / episode_rank ("Last episode added" sort).
+LIBRARY_CACHE_SCHEMA = 2
+# How many of each show library's most recently added episodes are read for exact dates.
+RECENT_EPISODES = 5000
+
+
+def _section_items(section, media_type: str):
+    """All titles of a library. Shows come in Plex's "Last Episode Date Added" order (newest first),
+    so each show's position in that order is known; falls back to the plain listing if this Plex
+    or plexapi doesn't accept that sort."""
+    if media_type == "show":
+        try:
+            return section.search(sort="episode.addedAt:desc")
+        except Exception as e:
+            logger.warning("'%s': Plex wouldn't sort by last episode added (%s); using the plain list",
+                           section.title, e)
+    return section.all()
+
+
+def _recent_episode_dates(section, limit: int = RECENT_EPISODES) -> Dict[str, int]:
+    """{show ratingKey: when its newest episode was added (epoch s)}, from the library's `limit`
+    most recently added episodes, read in one light request (no media/people elements). Shows whose
+    newest episode is older than that window are absent; apply_last_episode_dates fills those in."""
+    path = (f"/library/sections/{section.key}/all?type=4&sort=addedAt:desc"
+            f"&X-Plex-Container-Start=0&X-Plex-Container-Size={int(limit)}"
+            "&excludeElements=Media,Genre,Director,Writer,Role,Country,Guid,Field,Image,UltraBlurColors,Rating")
+    root = section._server.query(path)
+    dates: Dict[str, int] = {}
+    for el in root:
+        show = el.attrib.get("grandparentRatingKey")
+        added = el.attrib.get("addedAt")
+        if show and added and added.isdigit():
+            dates[show] = max(dates.get(show, 0), int(added))
+    return dates
+
+
+def apply_last_episode_dates(rows: List[dict], dates: Dict[str, int]) -> None:
+    """Give each show (rows in Plex's last-episode-added order, newest first) `episode_rank` (its
+    position in that order) and `last_episode_at` (epoch s): the exact date when its newest episode
+    is among the recent ones read, otherwise an estimate that keeps Plex's order: no later than the
+    show above it, and its own added date when that is earlier."""
+    prev = None
+    for rank, row in enumerate(rows):
+        exact = dates.get(row["id"])
+        if exact:
+            val = exact
+        else:
+            val = row.get("added_at")
+            if prev is not None and (val is None or val > prev):
+                val = prev
+        if prev is not None and val is not None and val > prev:
+            val = prev                       # never above the show Plex puts before it
+        row["episode_rank"] = rank
+        row["last_episode_at"] = val
+        if val is not None:
+            prev = val
 
 
 def _match_guid(guid):

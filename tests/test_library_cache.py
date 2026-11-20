@@ -12,13 +12,14 @@ def _m(monkeypatch, tmp_path, tv="Shows"):
     monkeypatch.setenv("LIBRARY_ROOTS", str(tmp_path))
     monkeypatch.setenv("TV_LIBRARIES", tv)
     from core.config import Config
-    from app.job_manager import JobManager
+    from app.job_manager import JobManager, LIBRARY_CACHE_SCHEMA
     m = JobManager(Config())
     m.reads = 0
 
     async def fake_read(media_type, allowed):
         m.reads += 1
-        return {"ok": True, "media_type": media_type, "allowed": list(allowed), "cached_at": time.time(),
+        return {"ok": True, "schema": LIBRARY_CACHE_SCHEMA, "media_type": media_type, "allowed": list(allowed),
+                "cached_at": time.time(),
                 "excluded": [], "sections": list(allowed),
                 "items": [{"id": "1", "title": "Mom"}, {"id": "2", "title": "Velvet Static"}]}
     m._read_libraries_from_plex = fake_read
@@ -81,3 +82,10 @@ def test_titles_that_leave_plex_are_pruned(monkeypatch, tmp_path):
     assert [i["id"] for i in m._library_cache["show"]["items"]] == ["2"]
     m2 = _m(monkeypatch, tmp_path)
     assert [i["id"] for i in run(m2.load_libraries("show"))["items"]] == ["2"]   # saved to disk too
+
+
+def test_list_saved_by_an_older_version_is_read_again(monkeypatch, tmp_path):
+    m = _m(monkeypatch, tmp_path)
+    run(m.load_libraries("show"))
+    m._library_cache["show"].pop("schema")                       # as saved before "last episode added"
+    assert not run(m.load_libraries("show"))["from_cache"] and m.reads == 2

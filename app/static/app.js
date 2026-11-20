@@ -20,6 +20,8 @@
     "title-asc": "Title A–Z", "title-desc": "Title Z–A",
     "released-desc": "Newest released", "released-asc": "Oldest released",
     "added-desc": "Newest added", "added-asc": "Oldest added",
+    // Shows only: Plex's "Last Episode Date Added" (a show moves up when a new episode arrives).
+    "episode-desc": "Newest episode added", "episode-asc": "Oldest episode added",
   };
   const PAGE = 90;
 
@@ -283,6 +285,7 @@
   function renderTypeChips() {
     $$("[data-type]").forEach((b) => b.classList.toggle("is-on", b.dataset.type === state.type));
     $("#search").placeholder = state.type === "show" ? "Search shows" : "Search movies";
+    syncSort();
   }
 
   // The library list comes from the server's cache (read from Plex at most once a day by default, or
@@ -505,6 +508,8 @@
         twin.ids.push(it.id); twin.libs.push(it.library_name);
         twin.seasons = Math.max(twin.seasons || 0, it.seasons || 0) || null;
         twin.added_at = Math.max(twin.added_at || 0, it.added_at || 0) || null;   // latest copy added
+        twin.last_episode_at = Math.max(twin.last_episode_at || 0, it.last_episode_at || 0) || null;
+        twin.episode_rank = Math.min(twin.episode_rank ?? Infinity, it.episode_rank ?? Infinity);
         twin.released = twin.released || it.released;
         return;
       }
@@ -519,13 +524,20 @@
   // ("Saw 2" before "Saw 10"). Dates: release date (year if that's all Plex has) or date added; titles
   // without that date always go last, and ties fall back to title A–Z.
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+  // "Last episode added" (shows): when the show's newest episode arrived in Plex, read with the list.
+  // Movies have no episodes, so on Movies that choice sorts by date added (and is kept for Shows).
+  function activeSort() {
+    const s = SORTS[state.sort] ? state.sort : "title-asc";
+    return state.type !== "show" && s.startsWith("episode-") ? s.replace("episode-", "added-") : s;
+  }
   function sortValue(it, field) {
     if (field === "added") return it.added_at || null;
+    if (field === "episode") return it.last_episode_at || null;
     if (field === "released") return it.released || (it.year ? `${it.year}-00-00` : null);
     return it.sort_key || (it.title || "").toLowerCase();
   }
   function sortItems(items) {
-    const [field, dir] = (SORTS[state.sort] ? state.sort : "title-asc").split("-");
+    const [field, dir] = activeSort().split("-");
     const sign = dir === "desc" ? -1 : 1;
     const byTitle = (a, b) => collator.compare(sortValue(a, "title"), sortValue(b, "title"));
     return items.slice().sort((a, b) => {
@@ -533,13 +545,23 @@
       const va = sortValue(a, field), vb = sortValue(b, field);
       if (va == null || vb == null) return va == null && vb == null ? byTitle(a, b) : (va == null ? 1 : -1);
       const c = typeof va === "number" ? va - vb : (va < vb ? -1 : va > vb ? 1 : 0);
-      return c ? sign * c : byTitle(a, b);
+      if (c) return sign * c;
+      // Same last-episode date: keep Plex's own order (its rank within the library) before titles.
+      if (field === "episode" && a.episode_rank != null && b.episode_rank != null && a.episode_rank !== b.episode_rank)
+        return dir === "desc" ? a.episode_rank - b.episode_rank : b.episode_rank - a.episode_rank;
+      return byTitle(a, b);
     });
   }
   const sortSelect = $("#sort-select");
+  // The two "last episode added" choices exist only on Shows (removed, not hidden: iOS's picker
+  // ignores hidden options).
+  const episodeOptions = $$("option[data-shows-only]", sortSelect);
   function syncSort() {
-    sortSelect.value = state.sort;
-    $("#sort-label").textContent = SORTS[state.sort];
+    const shows = state.type === "show";
+    episodeOptions.forEach((o) => { if (shows && !o.parentNode) sortSelect.append(o); else if (!shows) o.remove(); });
+    const s = activeSort();
+    sortSelect.value = s;
+    $("#sort-label").textContent = SORTS[s];
   }
   sortSelect.addEventListener("change", () => {
     state.sort = SORTS[sortSelect.value] ? sortSelect.value : "title-asc";
