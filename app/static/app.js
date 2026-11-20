@@ -1446,6 +1446,7 @@
 
   function followScan(jobId, libraries) {
     health.following = jobId;
+    health.lastRun = null;
     const bars = {};
     (libraries || [...health.selected]).forEach((l) => { bars[l] = { done: 0, total: null }; });
     $("#health-setup").hidden = true;
@@ -1512,7 +1513,17 @@
     return day === "TODAY" ? `today at ${t}` : day === "YESTERDAY" ? `yesterday at ${t}` : `${d.toLocaleDateString()} ${t}`;
   }
 
+  $("#lastrun-close").addEventListener("click", () => { health.lastRun = null; $("#health-lastrun").hidden = true; });
+  function renderLastRun() {
+    const box = $("#health-lastrun"), r = health.lastRun;
+    box.hidden = !r || health.scanning;
+    if (!r) return;
+    box.className = `summary lastrun ${r.warn ? "summary--warn" : "summary--ok"}`;
+    $("#lastrun-title").textContent = r.title;
+    $("#lastrun-text").textContent = r.text;
+  }
   function renderHealthResults() {
+    renderLastRun();
     const L = health.latest;
     // While a scan runs, the old results stay hidden: they'd be mistaken for the new ones.
     $("#health-results").hidden = !L || health.scanning;
@@ -1695,7 +1706,9 @@
     $("#btn-bulk-stop").disabled = false;
     $("#btn-bulk-close").hidden = true;
     $("#bulk-head").textContent = dryRun ? "Practice run…" : "Fixing titles…";
+    let runMode = bulkMode;
     const draw = (ev) => {
+      if (ev.mode) runMode = ev.mode;
       const pct = ev.total ? Math.round((ev.done / ev.total) * 100) : 0;
       $("#bulk-fill").style.width = pct + "%";
       $("#bulk-count").textContent = `${ev.done} of ${ev.total}`;
@@ -1728,7 +1741,18 @@
       $("#btn-bulk-stop").hidden = true;
       $("#btn-bulk-close").hidden = false;
       $("#btn-scan").disabled = false;
+      // Back to the list straight away: it now holds only what this fix didn't touch (the other
+      // button's titles included), with a note of what was done at the top.
+      const head = $("#bulk-head").textContent;
+      health.lastRun = {
+        title: `${BULK[runMode]?.icon || ""} ${BULK[runMode]?.label || "Bulk"} fix: ${head.toLowerCase()}`.trim(),
+        text: $("#bulk-stats").textContent,
+        warn: /stopped/i.test(head) || /error/i.test($("#bulk-stats").textContent),
+      };
+      $("#health-bulk").hidden = true;
       await refreshList();
+      renderHealthResults();
+      requestAnimationFrame(() => $("#health-results").scrollIntoView({ block: "start", behavior: "smooth" }));
     };
     const open = () => {
       es = new EventSource(`/api/events/${encodeURIComponent(jobId)}?after=${lastSeq}`);

@@ -1823,8 +1823,8 @@ class JobManager:
         finished re-reading the disk and marked the files missing. On
         timeout/failure we log a warning and search anyway. Then:
           * Movies: set the movie monitored, then MoviesSearch.
-          * Shows:  monitor the purged season(s) + episodes, then per-season
-            SeasonSearch.
+          * Shows:  monitor the purged season(s) + episodes, then EpisodeSearch for
+            exactly those episodes (never a whole season: see trigger_episode_search).
         """
         total = self.pending_arr_count()
         if total == 0:
@@ -1889,14 +1889,23 @@ class JobManager:
                             await self.arr.set_episodes_monitored(
                                 arr_instance, item_id, title, episodes, True, job.log
                             )
-                        # Step 3: search each affected season. SeasonSearch now
-                        # picks up the episodes we just monitored.
-                        for sn in seasons:
-                            if job.cancelled:
-                                break
-                            await self.arr.trigger_season_search(
-                                arr_instance, item_id, sn, title, job.log
+                        # Step 3: search exactly the removed episodes (EpisodeSearch). Not
+                        # SeasonSearch: the rescan marked every broken file of the series missing,
+                        # including episodes this run left alone (e.g. last copies during a "Good
+                        # Copy" fix), and a season search would download those too.
+                        if episodes:
+                            await self.arr.trigger_episode_search(
+                                arr_instance, item_id, title, episodes, job.log
                             )
+                        else:
+                            job.log(f"[ARR-SEARCH] No specific episodes recorded for '{title}'; "
+                                    f"searching season(s) {', '.join(f'S{int(s):02d}' for s in seasons)}.")
+                            for sn in seasons:
+                                if job.cancelled:
+                                    break
+                                await self.arr.trigger_season_search(
+                                    arr_instance, item_id, sn, title, job.log
+                                )
                     else:
                         # No specific seasons recorded: fall back to a series-wide
                         # search of whatever is already monitored.

@@ -6,7 +6,7 @@ support post-purge monitoring:
   After a purge, for each affected item the job manager runs:
     1. Rescan   (RefreshMovie / RescanSeries)  -> *arr notices the file is gone
     2. Monitor  (set monitored = true)          -> movie, or only purged seasons
-    3. Search   (MoviesSearch / SeasonSearch)   -> re-grab the monitored item
+    3. Search   (MoviesSearch / EpisodeSearch)  -> re-grab exactly what was removed
 
 Monitoring in Radarr/Sonarr v3 is a state change on the resource itself, not a
 /command. So steps that set monitoring GET the resource, mutate the
@@ -361,6 +361,39 @@ class ArrHandler:
             arr_instance,
             {"name": "SeriesSearch", "seriesId": series_id},
             f"[ARR-SEARCH] Search triggered for '{title}' in {arr_instance}",
+            log_callback,
+        )
+
+    async def trigger_episode_search(self, arr_instance: str, series_id: int, title: str,
+                                     season_episode_pairs: Iterable, log_callback=None) -> bool:
+        """Search for exactly these episodes in Sonarr (EpisodeSearch with their episode ids).
+
+        Used instead of SeasonSearch for re-downloads: the series rescan has just marked EVERY broken
+        file of the series missing (including episodes this run deliberately left alone, e.g. last
+        copies), and SeasonSearch would grab all monitored missing episodes of the season."""
+        base_url, api_key = self._conf(arr_instance)
+        if not base_url:
+            return False
+        wanted = {(int(s), int(e)) for s, e in season_episode_pairs}
+        if not wanted:
+            return False
+        try:
+            episodes = self._get_json(base_url, api_key, f"/api/v3/episode?seriesId={series_id}")
+        except Exception as e:
+            if log_callback:
+                log_callback(f"[ERROR] Could not read Sonarr episodes for '{title}': {e}")
+            return False
+        ids = sorted({ep.get("id") for ep in episodes
+                      if (ep.get("seasonNumber"), ep.get("episodeNumber")) in wanted and ep.get("id") is not None})
+        if not ids:
+            if log_callback:
+                log_callback(f"[WARN] No matching Sonarr episodes to search for '{title}'")
+            return False
+        names = ", ".join(f"S{s:02d}E{e:02d}" for s, e in sorted(wanted))
+        return await self._post_command(
+            arr_instance,
+            {"name": "EpisodeSearch", "episodeIds": ids},
+            f"[ARR-SEARCH] Episode search triggered for '{title}' {names} in {arr_instance}",
             log_callback,
         )
 

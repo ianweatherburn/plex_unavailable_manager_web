@@ -433,6 +433,11 @@ a:hover { color: var(--accent-hi); }
 .bk-list li .muted { flex-shrink: 0; }
 
 .hrow__mark { margin-right: 6px; font-size: 0.95em; }
+/* Note of the last bulk fix, shown above the list it returned to */
+.lastrun { flex-direction: row; align-items: flex-start; gap: 10px; margin-bottom: 12px; }
+.lastrun__text { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
+.lastrun__close { background: none; border: 0; color: var(--faint); font-size: 22px; line-height: 1; width: 32px; height: 32px;
+  margin: -6px -8px 0 0; border-radius: 8px; cursor: pointer; flex-shrink: 0; }
 .hrow__sub--last { color: var(--bad-text); }
 
 /* Activity: refresh button + pull to refresh */
