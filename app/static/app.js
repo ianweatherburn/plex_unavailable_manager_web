@@ -842,7 +842,9 @@
     const selCount = impact.sel.length;
     const leaving = impact.lost.length > 0;
     const isMovie = state.item.item.type === "movie";
-    const num = isMovie ? (state.item.item.year || "Movie") : `Episode ${ep.index ?? "?"}`;
+    // Shows: always say which season (Plex's season 0 is Specials), e.g. "Season 1 · Episode 10".
+    const seasonName = ep.season === 0 ? "Specials" : `Season ${ep.season ?? "?"}`;
+    const num = isMovie ? (state.item.item.year || "Movie") : `${seasonName} · Episode ${ep.index ?? "?"}`;
     const summary = selCount && !isOpen ? `${ep.summary} · ${selCount} selected` : ep.summary;
     const versions = isOpen ? ep.versions.map((v) => verRow(ep, v)).join("") : "";
     return `<article class="ep${isOpen ? " is-open" : ""}${leaving ? " ep--leaving" : ""}" data-ep="${esc(ep.key)}">
