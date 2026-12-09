@@ -870,12 +870,19 @@ class JobManager:
 
             def _run():
                 index = self.target_index()
+                for sec in sections:
+                    job._record("scan_progress", {"library": sec["title"], "done": 0, "total": None,
+                                                  "problems": 0, "files": 0,
+                                                  "phase": "Reading InfiniDysk's file list"})
                 index.load()                      # InfiniDysk read once; WebDAV/folders are prefetched
+                for sec in sections[1:]:
+                    job._record("scan_progress", {"library": sec["title"], "done": 0, "total": None,
+                                                  "problems": 0, "files": 0, "phase": "Queued"})
                 guard = FsGuard(self.config.library_roots, self.mapper, index,
                                 forbidden=self.config.protected_paths, cache_roots=True)
                 for sec in sections:
                     job._record("scan_progress", {"library": sec["title"], "done": 0, "total": None,
-                                                  "problems": 0, "files": 0})
+                                                  "problems": 0, "files": 0, "phase": "Starting"})
                     out = scan_section(self.guarded_plex(), guard, sec,
                                        on_progress=lambda ev: job._record("scan_progress", ev),
                                        cancelled=lambda: job.cancelled)

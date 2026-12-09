@@ -119,3 +119,18 @@ def test_row_after_removal_matches_a_rescan(fake_plex, plex_client, lib):
     _drop(fake_plex, 101, 12)
     assert partial == rescan_title(plex_client, lib.guard(), row)              # same as asking again
     assert row_after_removal(check, row, {(101, 12), (102, 21)}) is None
+
+
+def test_progress_moves_within_a_page(fake_plex, plex_client, lib, monkeypatch):
+    """One big Plex page still reports item-by-item progress (throttled), with a phase label."""
+    import core.safety.scanner as scanner
+    monkeypatch.setattr(scanner, "PROGRESS_EVERY_S", 0)
+    _library(fake_plex, lib)
+    progress = []
+    scan_section(plex_client, lib.guard(), {"key": 1, "title": "Shows", "type": "show"},
+                 progress.append, lambda: False, page_size=50)
+    counted = [p["done"] for p in progress if p.get("total")]
+    assert len(set(counted)) >= 4                        # 4 episodes, each reported
+    assert counted == sorted(counted)
+    assert {p.get("phase") for p in progress} >= {"Reading the library from Plex", "Checking files"}
+    assert progress[-1]["done"] == progress[-1]["total"] and progress[-1]["phase"] is None

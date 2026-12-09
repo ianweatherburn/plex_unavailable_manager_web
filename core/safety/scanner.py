@@ -10,6 +10,7 @@ cannot be verified are counted separately so a configuration problem is still vi
 """
 from __future__ import annotations
 
+import time
 from typing import Any, Callable
 
 from .classification import VersionClass, classify_from_disk
@@ -17,6 +18,7 @@ from .fs_guard import FsGuard
 from .plex_guard import PlexClient, parse_item
 
 PAGE_SIZE = 2000
+PROGRESS_EVERY_S = 0.25   # progress events while a page is being checked, at most this often
 TYPE_MOVIE, TYPE_SHOW, TYPE_EPISODE = 1, 2, 4
 
 ProgressFn = Callable[[dict], None]
@@ -154,25 +156,42 @@ def scan_section(plex: PlexClient, fs: FsGuard, section: dict, on_progress: Prog
             if not page or start >= total:
                 break
 
-    def scan_items(raw_items):
+    last_emit = [0.0]
+
+    def emit(done, total, unit="items", phase=None, force=False):
+        now = time.monotonic()
+        if not force and now - last_emit[0] < PROGRESS_EVERY_S:
+            return
+        last_emit[0] = now
+        ev = {"library": library, "done": done, "total": total, "problems": len(rows), "files": stats["files"],
+              "phase": phase}
+        if unit != "items":
+            ev["unit"] = unit
+        on_progress(ev)
+
+    def scan_items(raw_items, base=0, total=None, per_item=True):
         items = [parse_item(raw) for raw in raw_items]
+        if per_item:
+            emit(base, total, phase="Looking up link targets", force=True)
         fs.prefetch([p.file for it in items for m in it.media for p in m.parts])   # WebDAV folders in parallel
-        for item in items:
+        for i, item in enumerate(items, 1):
             if cancelled():
                 raise ScanCancelled()
             tally.record_item(item, tops)
+            if per_item:
+                emit(base + i, total, phase="Checking files")
 
     start, total, per_show = 0, None, False
     item_type = TYPE_MOVIE if kind == "movie" else TYPE_EPISODE
     while True:
+        emit(start, total, phase="Reading the library from Plex", force=True)
         page, total = plex.section_page(sid, item_type, start, page_size)
         if page and start == 0 and not any(p.get("Media") for p in page):
             per_show = True     # this Plex omits file paths in library listings: go show by show
             break
-        scan_items(page)
+        scan_items(page, start, total)
         start += len(page)
-        on_progress({"library": library, "done": min(start, total), "total": total,
-                     "problems": len(rows), "files": stats["files"]})
+        emit(min(start, total), total, force=True)
         if not page or start >= total:
             break
 
@@ -182,9 +201,9 @@ def scan_section(plex: PlexClient, fs: FsGuard, section: dict, on_progress: Prog
             if cancelled():
                 raise ScanCancelled()
             mc_items = plex._get(f"/library/metadata/{int(show_key)}/allLeaves")
-            scan_items([{**m, "librarySectionTitle": library} for m in mc_items.get("Metadata", []) or []])
-            on_progress({"library": library, "done": i, "total": len(keys), "unit": "shows",
-                         "problems": len(rows), "files": stats["files"]})
+            scan_items([{**m, "librarySectionTitle": library} for m in mc_items.get("Metadata", []) or []],
+                       per_item=False)
+            emit(i, len(keys), unit="shows", force=i == len(keys))
 
     return {"stats": stats, "rows": tally.finish()}
 

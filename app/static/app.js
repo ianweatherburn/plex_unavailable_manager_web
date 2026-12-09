@@ -1440,7 +1440,10 @@
     $("#health-bars").innerHTML = Object.entries(bars).map(([lib, b]) => {
       const pct = b.total ? Math.round((b.done / b.total) * 100) : 0;
       const unit = b.unit === "shows" ? "shows" : "items";
-      const txt = b.total == null ? "Waiting…" : `${b.done.toLocaleString()} of ${b.total.toLocaleString()} ${unit}`;
+      const done = b.total && b.done >= b.total;
+      const count = b.total == null ? "" : `${b.done.toLocaleString()} of ${b.total.toLocaleString()} ${unit}`;
+      const phase = done ? "" : (b.phase || (b.total == null ? "Waiting…" : ""));
+      const txt = [count, phase].filter(Boolean).map(esc).join(" · ");
       return `<div class="hbar${b.total && b.done >= b.total ? " hbar--done" : ""}"><div class="hbar__top"><span>${esc(lib)}</span><span>${txt}</span></div>
         <div class="hbar__track"><div class="hbar__fill" style="width:${pct}%"></div></div></div>`;
     }).join("");
