@@ -731,7 +731,20 @@ class JobManager:
             "unverifiable": sum(st["unverifiable"] for st in result["stats"]),
             "files": sum(st["files"] for st in result["stats"]),
             "resolved": (result.get("summary") or {}).get("resolved", 0),
+            "resolved_titles": list((result.get("summary") or {}).get("resolved_titles") or []),
         }
+
+    RESOLVED_KEEP = 200
+
+    @classmethod
+    def _add_resolved(cls, summary: dict, prev: dict, rows: List[dict]) -> None:
+        """Count and name the titles that left the Health list since the scan (newest first)."""
+        summary["resolved"] = prev.get("resolved", 0) + len(rows)
+        now = datetime.now(timezone.utc).isoformat()
+        named = [{"title": r.get("title") or "", "year": r.get("year"), "library": r.get("library"),
+                  "rating_key": r.get("rating_key"), "missing_files": r.get("missing_files"), "at": now}
+                 for r in rows]
+        summary["resolved_titles"] = (named + list(prev.get("resolved_titles") or []))[:cls.RESOLVED_KEEP]
 
     MIN_LINKS_FOR_WARNING = 20
 
@@ -763,10 +776,11 @@ class JobManager:
         keys = set(keys)
         rows = [r for r in latest.get("rows", []) if (r["library"], int(r["rating_key"])) not in keys]
         if len(rows) != len(latest.get("rows", [])):
+            dropped = [r for r in latest.get("rows", []) if (r["library"], int(r["rating_key"])) in keys]
             latest["rows"] = rows
             prev = latest.get("summary") or {}
             latest["summary"] = self._scan_summary(latest)
-            latest["summary"]["resolved"] = prev.get("resolved", 0) + len(keys)
+            self._add_resolved(latest["summary"], prev, dropped)
             try:
                 self._save_scan(latest)
             except OSError:
@@ -820,8 +834,8 @@ class JobManager:
                 continue
             replaced[key] = new
             left = new["missing_files"] if new else 0
-            updates.append({"title": old["title"], "library": old["library"], "rating_key": old["rating_key"],
-                            "remaining": left})
+            updates.append({"title": old["title"], "year": old.get("year"), "library": old["library"],
+                            "rating_key": old["rating_key"], "remaining": left})
             job.log(f"[HEALTH] {old['title']} ({old['library']}): "
                     + ("fixed, removed from the Health list." if not new else f"{left} missing file(s) left."))
         if replaced:
@@ -835,7 +849,8 @@ class JobManager:
             latest["rows"] = rows
             prev = latest.get("summary") or {}
             latest["summary"] = self._scan_summary(latest)
-            latest["summary"]["resolved"] = prev.get("resolved", 0) + sum(1 for v in replaced.values() if v is None)
+            gone = [r for r in hits if replaced.get((r["library"], int(r["rating_key"])), r) is None]
+            self._add_resolved(latest["summary"], prev, gone)
             latest["updated_at"] = datetime.now(timezone.utc).isoformat()
             try:
                 self._save_scan(latest)
@@ -1118,7 +1133,7 @@ class JobManager:
         total = len(rows)
         tally = {"done": 0, "total": total, "removed": 0, "skipped": 0, "errors": 0,
                  "left_other": 0, "mode": mode, "fixed_titles": 0, "nothing_to_do": 0, "dry_run": dry_run,
-                 "timed_out": []}
+                 "timed_out": [], "titles": []}
         all_removed, last_batch, stop_reason = [], None, None
         what = "where a good copy remains" if mode == "good" else "with LAST copies (they leave Plex)"
         job.log(f"[BULK] {'PRACTICE (dry run)' if dry_run else 'LIVE'}: fixing {total} title(s) {what}.")
@@ -1184,6 +1199,12 @@ class JobManager:
                         job.log(f"[BULK] {where}: {o.status.upper()} {o.selection.rating_key}/{o.selection.media_id}: {o.message}")
                     deleted = [o for o in result.outcomes if o.status == "deleted"]
                     all_removed.extend(deleted)
+                    entry = None
+                    if removed:
+                        entry = {"title": row["title"], "year": row.get("year"), "library": row["library"],
+                                 "rating_key": row["rating_key"], "files": len(removed),
+                                 "episodes": self._episode_codes(removed), "fixed": None}
+                        tally["titles"].append(entry)
                     if deleted and not dry_run:
                         job._record("bulk_step", {"state": "active", "text": "Updating the Health list"})
                         gone = {(o.selection.rating_key, o.selection.media_id) for o in deleted}
@@ -1194,6 +1215,11 @@ class JobManager:
                         updates = await self._refresh_scan(job, deleted, guard=guard, known=known)
                         await self._prune_library_cache(job, deleted)
                         tally["fixed_titles"] += sum(1 for u in updates if not u["remaining"])
+                        mine = [u for u in updates if int(u["rating_key"]) == int(row["rating_key"])
+                                and u["library"] == row["library"]]
+                        if entry is not None and mine:
+                            entry["fixed"] = not mine[0]["remaining"]
+                            entry["remaining"] = mine[0]["remaining"]
                     if result.aborted or any(o.status == "error" for o in result.outcomes):
                         stop_reason = result.abort_reason or f"{where}: a removal failed, stopped to be safe."
                         if job.cancelled:
@@ -1220,6 +1246,19 @@ class JobManager:
             await job.emit("bulk_summary", {**tally, "dry_run": dry_run, "stopped": str(e), "arr": None})
         finally:
             self._finish_job(job)
+
+    @staticmethod
+    def _episode_codes(outcomes) -> List[str]:
+        """S01E02-style codes of the episodes behind removed files (empty for movies)."""
+        codes = []
+        for o in outcomes:
+            it = getattr(o, "item", None)
+            if getattr(it, "type", None) != "episode":
+                continue
+            s, e = getattr(it, "parent_index", None), getattr(it, "index", None)
+            if s is not None and e is not None:
+                codes.append(f"S{int(s):02d}E{int(e):02d}")
+        return sorted(set(codes))
 
     @staticmethod
     def _arr_of(it) -> str:

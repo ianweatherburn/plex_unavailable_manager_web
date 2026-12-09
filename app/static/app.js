@@ -1531,6 +1531,27 @@
     box.className = `summary lastrun ${r.warn ? "summary--warn" : "summary--ok"}`;
     $("#lastrun-title").textContent = r.title;
     $("#lastrun-text").textContent = r.text;
+    const list = $("#lastrun-list");
+    const ts = r.titles || [];
+    list.hidden = !ts.length;
+    list.innerHTML = ts.length ? titleListHtml(ts, (t) => {
+      const what = `${plural(t.files, "file")} ${t.dry_run ? "would be removed" : "removed"}`
+        + (t.episodes && t.episodes.length ? ` (${t.episodes.join(", ")})` : "");
+      const state = t.dry_run ? "" : t.fixed === true ? "fixed, off the list"
+        : t.fixed === false ? `${plural(t.remaining, "missing file")} left` : "";
+      return { mark: t.dry_run ? "·" : t.fixed === false ? "◐" : "✓", detail: [what, state].filter(Boolean).join(" · ") };
+    }) : "";
+  }
+
+  // One line per title: "✓ Title (Year) · Library" with a detail line under it.
+  function titleListHtml(items, describe) {
+    return `<ul class="titlelist">` + items.map((t) => {
+      const d = describe(t);
+      const name = `${t.title || "Untitled"}${t.year ? ` (${t.year})` : ""}`;
+      return `<li><span class="titlelist__mark" aria-hidden="true">${esc(d.mark)}</span><span class="titlelist__body">`
+        + `<span class="titlelist__name">${esc(name)}</span> <span class="titlelist__lib">${esc(t.library || "")}</span>`
+        + (d.detail ? `<span class="titlelist__detail">${esc(d.detail)}</span>` : "") + `</span></li>`;
+    }).join("") + `</ul>`;
   }
   function renderHealthResults() {
     renderLastRun();
@@ -1548,7 +1569,7 @@
     if (L.error) lines.push(L.error);
     if (sm.unverifiable) lines.push(`${plural(sm.unverifiable, "file")} couldn't be checked (no store configured for where ${sm.unverifiable === 1 ? "it points" : "they point"}, a store that couldn't be reached, or outside your library folders) and ${sm.unverifiable === 1 ? "is" : "are"} not listed.`);
     const title = sm.titles ? `${plural(sm.titles, "title")} ${sm.titles === 1 ? "has" : "have"} missing files` : "No missing files found";
-    if (sm.resolved) lines.push(`${plural(sm.resolved, "title")} fixed since this scan.`);
+    const resolvedList = (sm.resolved_titles || []);
     const stores = Object.values(L.stores || {}).filter((o) => o.links);
     if (stores.length) lines.push("Links per store: " + stores.map((o) =>
       `${o.label}${o.retired ? " (retired)" : ""} ${o.links.toLocaleString()}${o.missing ? `, ${o.missing.toLocaleString()} missing` : ""}`).join(" · "));
@@ -1563,6 +1584,12 @@
           : o.source === "scandir" ? `the ${o.label} folder isn't mounted properly` : `${o.label} isn't set up right`;
         return `<span class="summary__warn">⚠️ ${esc(o.label)}: ${o.pct}% of its ${o.links.toLocaleString()} links look missing (warning above ${o.max_missing_pct}%). That often means ${esc(cause)}, not that the files are gone. Check it before fixing in bulk.</span>`;
       }).join("")
+      + (sm.resolved ? `<details class="resolved"><summary>${esc(plural(sm.resolved, "title"))} fixed since this scan</summary>`
+        + (resolvedList.length ? titleListHtml(resolvedList, (t) => ({ mark: "✓",
+            detail: [t.missing_files ? `${plural(t.missing_files, "missing file")} cleared` : "", t.at ? whenText(t.at) : ""]
+              .filter(Boolean).join(" · ") }))
+          : `<span class="muted small">Names are kept for fixes made from version 4.8 on.</span>`)
+        + `</details>` : "")
       + `<span class="muted small">Titles drop off this list as you fix them here. Problems that appear later need a new scan.</span>`;
     if (health.flash) {
       const fixed = health.flash.filter((h) => !h.remaining);
@@ -1717,7 +1744,7 @@
     $("#btn-bulk-stop").disabled = false;
     $("#btn-bulk-close").hidden = true;
     $("#bulk-head").textContent = dryRun ? "Practice run…" : "Fixing titles…";
-    let runMode = bulkMode;
+    let runMode = bulkMode, runTitles = [];
     const draw = (ev) => {
       if (ev.mode) runMode = ev.mode;
       const pct = ev.total ? Math.round((ev.done / ev.total) * 100) : 0;
@@ -1758,6 +1785,7 @@
       health.lastRun = {
         title: `${BULK[runMode]?.icon || ""} ${BULK[runMode]?.label || "Bulk"} fix: ${head.toLowerCase()}`.trim(),
         text: $("#bulk-stats").textContent,
+        titles: runTitles,
         warn: /stopped/i.test(head) || /error/i.test($("#bulk-stats").textContent),
       };
       $("#health-bulk").hidden = true;
@@ -1786,6 +1814,7 @@
         track(e);
         const s = JSON.parse(e.data);
         dryRun = s.dry_run;
+        runTitles = (s.titles || []).map((t) => ({ ...t, dry_run: s.dry_run }));
         draw({ ...s, phase: "" });
         $("#bulk-head").textContent = s.stopped ? "Stopped" : (s.dry_run ? "Practice run finished" : "Finished");
         const extra = [];
