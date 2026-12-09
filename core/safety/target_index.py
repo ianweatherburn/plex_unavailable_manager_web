@@ -3,7 +3,8 @@
 All implementations work on *target paths as written in the symlink* (e.g. /mnt/remote/nzbdav/...).
 
 - SetTargetIndex: in-memory set (tests, and the base for bulk sources).
-- InfiniDyskDbIndex: one read-only query against InfiniDysk's SQLite DB (DavItems) -> full set.
+- InfiniDyskApiIndex: InfiniDysk 2.x admin API (GET /api/v1/files/{id}, paged listing for bulk scans).
+- InfiniDyskDbIndex: one read-only query against InfiniDysk 1.x's SQLite DB (DavItems) -> full set.
 - WebDavIndex: one PROPFIND Depth:1 per unique target directory, straight to InfiniDysk (bypasses rclone).
 - ScandirIndex: one os.scandir per unique target directory through the FUSE mount (fallback).
 
@@ -40,6 +41,32 @@ class TargetIndex(Protocol):
 
 def _norm(p: str) -> str:
     return posixpath.normpath(p)
+
+
+_GUID = re.compile(r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
+
+
+def parse_infinidysk_target(target: str, mount_prefix: str) -> tuple[str, str]:
+    """Return ("id", guid) or ("path", "/content/..."). Raises TargetIndexError for anything else.
+
+    Symlink targets take one of two forms under the mount prefix:
+      stable:  {mount}/.ids/a/b/c/d/e/<guid>   (first five GUID chars as directories)
+      content: {mount}/content/<library>/<release>/<file>
+    """
+    mount_prefix = _norm(mount_prefix)
+    t = _norm(target)
+    if not t.startswith(mount_prefix + "/"):
+        raise TargetIndexError(f"target {target} is outside {mount_prefix}")
+    rel = t[len(mount_prefix):]  # starts with "/"
+    segs = rel.strip("/").split("/")
+    if segs[0] == ".ids":
+        guid = segs[-1].lower()
+        if len(segs) != 7 or not _GUID.match(guid) or [s.lower() for s in segs[1:6]] != list(guid[:5]):
+            raise TargetIndexError(f"malformed .ids target {target}")
+        return "id", guid
+    if segs[0] == "content" and len(segs) >= 3:
+        return "path", rel
+    raise TargetIndexError(f"unrecognised target layout {target}")
 
 
 class SetTargetIndex:
@@ -83,7 +110,7 @@ class InfiniDyskDbIndex:
     valid link.
     """
 
-    GUID = re.compile(r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
+    GUID = _GUID
 
     def __init__(self, db_path: str, mount_prefix: str, min_expected: int = 100):
         db_path = db_path.rstrip("/")
@@ -179,19 +206,7 @@ class InfiniDyskDbIndex:
 
     def parse(self, target: str) -> tuple[str, str]:
         """Return ("id", guid) or ("path", virtual_path). Raises TargetIndexError for anything else."""
-        t = _norm(target)
-        if not t.startswith(self.mount_prefix + "/"):
-            raise TargetIndexError(f"target {target} is outside {self.mount_prefix}")
-        rel = t[len(self.mount_prefix):]  # starts with "/"
-        segs = rel.strip("/").split("/")
-        if segs[0] == ".ids":
-            guid = segs[-1].lower()
-            if len(segs) != 7 or not self.GUID.match(guid) or [s.lower() for s in segs[1:6]] != list(guid[:5]):
-                raise TargetIndexError(f"malformed .ids target {target}")
-            return "id", guid
-        if segs[0] == "content" and len(segs) >= 3:
-            return "path", rel
-        raise TargetIndexError(f"unrecognised target layout {target}")
+        return parse_infinidysk_target(target, self.mount_prefix)
 
     def load(self) -> int:
         self.check_schema()
@@ -254,6 +269,193 @@ class InfiniDyskDbIndex:
                     return conn.execute(sql, (key,)).fetchone() is None
             except sqlite3.Error as e2:
                 raise TargetIndexError(f"InfiniDysk query failed: {e2}") from e2
+
+
+def _get_only(request: httpx.Request) -> None:
+    if request.method.upper() != "GET":
+        raise TargetIndexError(f"blocked InfiniDysk API {request.method} {request.url.path}: index is read-only")
+
+
+class InfiniDyskApiIndex:
+    """InfiniDysk 2.x: ask its admin API whether a link target exists. Read-only by construction.
+
+    2.x replaced the 1.x `db.sqlite` (DavItems) with `infinidysk.sqlite` and a new schema, and serves
+    an admin API on the same port as the UI/WebDAV (default 3000), authenticated with `X-Api-Key`.
+
+      * `.ids/a/b/c/d/e/<guid>` targets: GET /api/v1/files/<guid>. 200 = the item exists; a JSON
+        404 (`{"error": ...}`) = it does not. Any other answer (401, 5xx, HTML 404 from a proxy or a
+        wrong URL, timeout) raises TargetIndexError, so the link is "Can't verify", never "missing".
+      * `content/...` targets: GET /api/v1/files?path=<its folder>, then look for the entry.
+      * load(): for the library-wide Health scan, page through GET /api/v1/files (every file under
+        /content, flat), plus the same with state=hidden (hidden files are only listed when asked
+        for), and answer from memory. A failed or implausibly small load raises.
+      * confirm_absent() is always a fresh single-item request, never the loaded copy.
+
+    Safety: the client refuses any method but GET before it leaves the process (the same API can
+    DELETE /api/v1/files/{id}). A found item counts as present whatever its health state: a false
+    "exists" only blocks a removal, a false "absent" would remove a valid link.
+    """
+
+    PAGE = 1000
+
+    def __init__(self, base_url: str, mount_prefix: str, api_key: str, min_expected: int = 100,
+                 client: httpx.Client | None = None, timeout: float = 20):
+        self.base_url = base_url.rstrip("/")
+        self.mount_prefix = _norm(mount_prefix)
+        self.min_expected = min_expected
+        self.client = client or httpx.Client(timeout=timeout)
+        if api_key:
+            self.client.headers["X-Api-Key"] = api_key
+        self.client.headers.setdefault("Accept", "application/json")
+        self.client.event_hooks["request"] = [*self.client.event_hooks.get("request", []), _get_only]
+        self._ids: frozenset[str] | None = None
+        self._paths: frozenset[str] | None = None
+
+    # ── HTTP ──
+    def _get(self, path: str, params: dict | None = None) -> httpx.Response:
+        url = f"{self.base_url}{path}"
+        try:
+            resp = self.client.get(url, params=params)
+        except TargetIndexError:
+            raise
+        except httpx.HTTPError as e:
+            raise TargetIndexError(f"InfiniDysk API unreachable ({type(e).__name__}: {e})") from e
+        if resp.status_code == 401:
+            raise TargetIndexError("InfiniDysk API key rejected (401): check INFINIDYSK_API_KEY")
+        return resp
+
+    @staticmethod
+    def _json(resp: httpx.Response, what: str):
+        try:
+            return resp.json()
+        except ValueError as e:
+            raise TargetIndexError(f"{what}: HTTP {resp.status_code}, not JSON (wrong INFINIDYSK_URL?)") from e
+
+    def _is_api_404(self, resp: httpx.Response) -> bool:
+        """A 404 means "absent" only when it is InfiniDysk's own JSON error body."""
+        if resp.status_code != 404:
+            return False
+        try:
+            body = resp.json()
+        except ValueError:
+            return False
+        return isinstance(body, dict) and "error" in body
+
+    def _page(self, params: dict, what: str) -> dict:
+        resp = self._get("/api/v1/files", params)
+        if resp.status_code != 200:
+            raise TargetIndexError(f"{what}: HTTP {resp.status_code}")
+        body = self._json(resp, what)
+        if not isinstance(body, dict) or not isinstance(body.get("entries"), list) or "total" not in body:
+            raise TargetIndexError(f"{what}: unexpected response shape (API changed?)")
+        return body
+
+    # ── store contract ──
+    def parse(self, target: str) -> tuple[str, str]:
+        return parse_infinidysk_target(target, self.mount_prefix)
+
+    def health(self) -> tuple[bool, str]:
+        """Reachable, key accepted, and the library looks plausibly populated."""
+        try:
+            body = self._page({"limit": 1}, "InfiniDysk file list")
+        except TargetIndexError as e:
+            return False, str(e)
+        if int(body["total"]) < self.min_expected:
+            return False, (f"InfiniDysk lists {body['total']} files (< {self.min_expected}); refusing to trust it")
+        return True, ""
+
+    def item(self, guid: str) -> dict | None:
+        """The FileDetails of one item, or None when InfiniDysk says it doesn't exist."""
+        resp = self._get(f"/api/v1/files/{guid.lower()}")
+        if resp.status_code == 200:
+            body = self._json(resp, f"InfiniDysk item {guid}")
+            if not isinstance(body, dict):
+                raise TargetIndexError(f"InfiniDysk item {guid}: unexpected response shape")
+            return body
+        if self._is_api_404(resp):
+            return None
+        raise TargetIndexError(f"InfiniDysk item {guid}: HTTP {resp.status_code}")
+
+    def _path_exists(self, rel: str) -> bool:
+        folder, name = posixpath.split(rel)
+        for state in (None, "hidden"):
+            offset = 0
+            while True:
+                params = {"path": folder, "limit": self.PAGE, "offset": offset}
+                if state:
+                    params["state"] = state
+                resp = self._get("/api/v1/files", params)
+                if self._is_api_404(resp):
+                    break                 # folder not listed in this state; try the next one
+                if resp.status_code != 200:
+                    raise TargetIndexError(f"InfiniDysk folder {folder}: HTTP {resp.status_code}")
+                body = self._json(resp, f"InfiniDysk folder {folder}")
+                entries = body.get("entries") if isinstance(body, dict) else None
+                if not isinstance(entries, list):
+                    raise TargetIndexError(f"InfiniDysk folder {folder}: unexpected response shape")
+                if any(e.get("path") == rel or e.get("name") == name for e in entries):
+                    return True
+                offset += len(entries)
+                if not entries or offset >= int(body.get("total") or 0):
+                    break
+        return False
+
+    def _query(self, kind: str, key: str) -> bool:
+        return self.item(key) is not None if kind == "id" else self._path_exists(key)
+
+    def load(self) -> int:
+        """Read every file once (Health scan). Retried once if the list changed while paging."""
+        for attempt in (1, 2):
+            ids: set[str] = set()
+            paths: set[str] = set()
+            stable = True
+            for state in (None, "hidden"):
+                offset, total0 = 0, None
+                while True:
+                    params = {"limit": self.PAGE, "offset": offset, "sort": "added", "order": "asc"}
+                    if state:
+                        params["state"] = state
+                    body = self._page(params, "InfiniDysk file list")
+                    total = int(body["total"])
+                    total0 = total if total0 is None else total0
+                    stable &= total == total0
+                    for e in body["entries"]:
+                        if e.get("item_id"):
+                            ids.add(str(e["item_id"]).lower())
+                        if e.get("path"):
+                            paths.add(e["path"])
+                    offset += len(body["entries"])
+                    if not body["entries"] or offset >= total:
+                        break
+            if stable or attempt == 2:
+                if not stable:
+                    logger.warning("InfiniDysk file list changed while it was read; a few files may show as "
+                                   "missing in this scan (removals re-check each file first)")
+                break
+        if len(ids) < self.min_expected:
+            raise TargetIndexError(f"InfiniDysk listed {len(ids)} files (< {self.min_expected}); refusing to trust it")
+        self._ids, self._paths = frozenset(ids), frozenset(paths)
+        return len(ids)
+
+    @property
+    def loaded(self) -> bool:
+        return self._ids is not None
+
+    def exists(self, target: str) -> bool:
+        kind, key = self.parse(target)
+        if self._ids is not None and self._paths is not None:
+            if kind == "id":
+                if key in self._ids:
+                    return True
+            elif key in self._paths:
+                return True
+            # Not in the bulk list: ask directly before believing it (files can be listed under an
+            # item id that differs from the .ids name, or arrive after the list was read).
+        return self._query(kind, key)
+
+    def confirm_absent(self, target: str) -> bool:
+        kind, key = self.parse(target)
+        return not self._query(kind, key)
 
 
 def _propfind_only(request: httpx.Request) -> None:

@@ -1551,6 +1551,7 @@
       + suspects.map((o) => {
         const cause = o.source === "webdav" ? `${o.label} was down or its URL or login is wrong`
           : o.source === "infinidysk_db" ? "InfiniDysk's database is out of date or not the right one"
+          : o.source === "infinidysk_api" ? "InfiniDysk is still importing or repairing, or INFINIDYSK_URL points at the wrong server"
           : o.source === "scandir" ? `the ${o.label} folder isn't mounted properly` : `${o.label} isn't set up right`;
         return `<span class="summary__warn">⚠️ ${esc(o.label)}: ${o.pct}% of its ${o.links.toLocaleString()} links look missing (warning above ${o.max_missing_pct}%). That often means ${esc(cause)}, not that the files are gone. Check it before fixing in bulk.</span>`;
       }).join("")

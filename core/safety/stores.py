@@ -2,7 +2,8 @@
 
 A library can link into several stores at once, e.g.
 
-    /mnt/remote/nzbdav           InfiniDysk      -> its database (read-only), no mount access
+    /mnt/remote/nzbdav           InfiniDysk 2.x  -> its admin API (GET only), no mount access
+                                 (InfiniDysk 1.x -> its database, read-only)
     /mnt/remote/torbox/torrents  Torbox          -> WebDAV listing of that torrent's folder
     /mnt/remote/realdebrid       Zurg/Real-Debrid -> retired (gone), or WebDAV when it's back
     /media/videos                local disk      -> folder listing
@@ -26,11 +27,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .fs_guard import UnsafeConfiguration
-from .target_index import (InfiniDyskDbIndex, ScandirIndex, TargetIndexError, WebDavIndex)
+from .target_index import (InfiniDyskApiIndex, InfiniDyskDbIndex, ScandirIndex, TargetIndexError, WebDavIndex)
 
 logger = logging.getLogger(__name__)
 
-SOURCES = ("infinidysk_db", "webdav", "scandir", "retired")
+SOURCES = ("infinidysk_api", "infinidysk_db", "webdav", "scandir", "retired")
 
 
 def _norm(p: str) -> str:
@@ -42,11 +43,12 @@ class StoreSpec:
     name: str
     prefix: str
     source: str
-    url: str = ""                 # webdav: URL of the folder that `prefix` is mounted from
+    url: str = ""                 # webdav: URL of the folder that `prefix` is mounted from; infinidysk_api: server URL
     user: str = ""
     password: str = ""
     path: str = ""                # scandir: where `prefix` is visible inside the container (default: prefix)
     db: str = ""                  # infinidysk_db: db file or appdata dir
+    api_key: str = field(default="", repr=False)   # infinidysk_api: admin API key (secret)
     min_items: int = 100
     max_missing_pct: float = 20.0  # Health scan warns when more than this share of the store's links look missing
     display: str = ""             # optional STORE_<NAME>_LABEL
@@ -78,6 +80,10 @@ def validate_specs(specs: list[StoreSpec]) -> list[str]:
             errors.append(f"store {s.name}: SOURCE must be one of {', '.join(SOURCES)}, got {s.source!r}")
         if s.source == "webdav" and not s.url:
             errors.append(f"store {s.name}: SOURCE=webdav needs URL")
+        if s.source == "infinidysk_api" and not s.url:
+            errors.append(f"store {s.name}: SOURCE=infinidysk_api needs URL (or INFINIDYSK_URL)")
+        if s.source == "infinidysk_api" and not s.api_key:
+            errors.append(f"store {s.name}: SOURCE=infinidysk_api needs API_KEY (or INFINIDYSK_API_KEY)")
         if s.source == "infinidysk_db" and not s.db:
             errors.append(f"store {s.name}: SOURCE=infinidysk_db needs DB (or INFINIDYSK_DB)")
     for i, a in enumerate(specs):
@@ -130,6 +136,8 @@ class Store:
 def build_store(spec: StoreSpec) -> Store:
     if spec.source == "retired":
         return Store(spec)
+    if spec.source == "infinidysk_api":
+        return Store(spec, InfiniDyskApiIndex(spec.url, spec.prefix, spec.api_key, min_expected=spec.min_items))
     if spec.source == "infinidysk_db":
         return Store(spec, InfiniDyskDbIndex(spec.db, spec.prefix, min_expected=spec.min_items))
     if spec.source == "webdav":
@@ -181,10 +189,10 @@ class StoreRouter:
 
     # ── bulk helpers (Health scan) ──
     def load(self) -> None:
-        """Read InfiniDysk stores in full (thousands of lookups follow). Unhealthy stores are skipped:
-        their targets will raise when asked."""
+        """Read InfiniDysk stores (DB or API) in full (thousands of lookups follow). Unhealthy stores
+        are skipped: their targets will raise when asked."""
         for s in self.stores:
-            if isinstance(s.index, InfiniDyskDbIndex) and s.health()[0] and not s.index.loaded:
+            if isinstance(s.index, (InfiniDyskDbIndex, InfiniDyskApiIndex)) and s.health()[0] and not s.index.loaded:
                 try:
                     s.index.load()
                 except TargetIndexError as e:

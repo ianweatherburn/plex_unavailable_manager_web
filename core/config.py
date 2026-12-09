@@ -103,7 +103,12 @@ class Config:
         self._path_map = os.environ.get("PATH_MAP", "")
         # Where symlink targets point (the rclone/WebDAV mount on the host). Protected: nothing under
         # it is ever written, and library roots overlapping it are refused at startup.
-        self._target_mount_prefix = os.environ.get("TARGET_MOUNT_PREFIX", "/mnt/remote/nzbdav")
+        # InfiniDysk 2.x admin API (replaces reading 1.x's db.sqlite). With URL + key set, every
+        # infinidysk_db store is served by the API instead.
+        self._infinidysk_url = os.environ.get("INFINIDYSK_URL", "").strip().rstrip("/")
+        self._infinidysk_mount = os.environ.get("INFINIDYSK_MOUNT", "").strip()
+        self._infinidysk_api_key = os.environ.get("INFINIDYSK_API_KEY", "").strip()
+        self._target_mount_prefix = os.environ.get("TARGET_MOUNT_PREFIX", self._infinidysk_mount or "/mnt/remote/nzbdav")
         # Stores that are no longer used (e.g. an old Real-Debrid mount). Links pointing under these
         # are treated as broken without a lookup. Comma-separated; empty = none.
         self._retired_target_prefixes = [p.strip() for p in os.environ.get("RETIRED_TARGET_PREFIXES", "").split(",")
@@ -112,6 +117,8 @@ class Config:
         # webdav (PROPFIND per folder, straight to InfiniDysk) or scandir (one listing per folder
         # through the FUSE mount; needs the mount inside the container).
         self._target_source = os.environ.get("TARGET_SOURCE", "infinidysk_db").strip().lower()
+        if self._target_source == "infinidysk_db" and self.infinidysk_api_configured:
+            self._target_source = "infinidysk_api"
         self._infinidysk_db = os.environ.get("INFINIDYSK_DB", "/infinidysk")
         self._infinidysk_min_items = _get_int("INFINIDYSK_MIN_ITEMS", 100)
         self._infinidysk_webdav_url = os.environ.get("INFINIDYSK_WEBDAV_URL", "")
@@ -236,12 +243,17 @@ class Config:
                 key = "STORE_" + "".join(ch if ch.isalnum() else "_" for ch in n.upper()) + "_"
                 env = lambda k, d="": os.environ.get(key + k, d).strip()  # noqa: E731
                 source = env("SOURCE", "").lower()
+                if source == "infinidysk_db" and self.infinidysk_api_configured:
+                    source = "infinidysk_api"      # InfiniDysk 2.x: same store, answered by its API
+                api = source == "infinidysk_api"
                 try:
                     pct = float(env("MAX_MISSING_PCT", "20") or 20)
                 except ValueError:
                     pct = 20.0
                 specs.append(StoreSpec(
-                    name=n, prefix=env("PREFIX"), source=source, url=env("URL"), user=env("USER"),
+                    name=n, prefix=env("PREFIX") or (self._infinidysk_mount if api else ""), source=source,
+                    url=env("URL") or (self._infinidysk_url if api else ""), user=env("USER"),
+                    api_key=(os.environ.get(key + "API_KEY", "").strip() or self._infinidysk_api_key) if api else "",
                     password=os.environ.get(key + "PASSWORD", ""), path=env("PATH"),
                     db=env("DB") or (self._infinidysk_db if source == "infinidysk_db" else ""),
                     min_items=_get_int(key + "MIN_ITEMS", self._infinidysk_min_items),
@@ -250,13 +262,19 @@ class Config:
         legacy = self._target_source
         specs.append(StoreSpec(
             name="infinidysk", prefix=self._target_mount_prefix, source=legacy,
-            url=self._infinidysk_webdav_url if legacy == "webdav" else "",
+            url=(self._infinidysk_webdav_url if legacy == "webdav"
+                 else self._infinidysk_url if legacy == "infinidysk_api" else ""),
+            api_key=self._infinidysk_api_key if legacy == "infinidysk_api" else "",
             user=self._infinidysk_webdav_user, password=self._infinidysk_webdav_password,
             db=self._infinidysk_db if legacy == "infinidysk_db" else "", min_items=self._infinidysk_min_items))
         for i, p in enumerate(self._retired_target_prefixes, 1):
             specs.append(StoreSpec(name=f"retired{i}" if len(self._retired_target_prefixes) > 1 else "retired",
                                    prefix=p, source="retired"))
         return specs
+
+    @property
+    def infinidysk_api_configured(self) -> bool:
+        return bool(self._infinidysk_url and self._infinidysk_api_key)
 
     @property
     def target_stores(self):
@@ -435,8 +453,8 @@ class Config:
             errors.append("APP_PASSWORD is not set (the web UI would be unprotected).")
         from core.safety.stores import validate_specs
         if not os.environ.get("TARGET_STORES", "").strip():
-            if self._target_source not in ("infinidysk_db", "webdav", "scandir"):
-                errors.append("TARGET_SOURCE must be infinidysk_db, webdav or scandir.")
+            if self._target_source not in ("infinidysk_api", "infinidysk_db", "webdav", "scandir"):
+                errors.append("TARGET_SOURCE must be infinidysk_api, infinidysk_db, webdav or scandir.")
             if self._target_source == "webdav" and not self._infinidysk_webdav_url:
                 errors.append("TARGET_SOURCE=webdav needs INFINIDYSK_WEBDAV_URL.")
         errors += validate_specs(self._store_specs)
@@ -477,6 +495,9 @@ class Config:
                      + (f" {st.url}" if st.url else "") + (f" (user {st.user}, password {'set' if st.password else 'unset'})" if st.user else "")
                      + (f" path {st.path}" if st.path else ""))
         L.append(f"  TARGET_SOURCE                  = {self._target_source}")
+        L.append(f"  INFINIDYSK_URL                 = {self._infinidysk_url or '(unset)'}")
+        L.append(f"  INFINIDYSK_MOUNT               = {self._infinidysk_mount or '(unset)'}")
+        L.append(f"  INFINIDYSK_API_KEY             = {self._secret_state(self._infinidysk_api_key)}")
         L.append(f"  INFINIDYSK_DB (read-only)      = {self._infinidysk_db}")
         L.append(f"  INFINIDYSK_WEBDAV_URL          = {self._infinidysk_webdav_url or '(unset)'}")
         L.append(f"  AUDIT_DB                       = {self._audit_db}")

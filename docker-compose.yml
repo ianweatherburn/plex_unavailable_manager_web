@@ -6,9 +6,9 @@
 #                            SAME path Plex reports (or set PATH_MAP in .env). This is the only
 #                            writable media path, and the app only ever removes broken symlinks
 #                            inside LIBRARY_ROOTS.
-#   /infinidysk (read-only)  InfiniDysk's appdata (db.sqlite + its WAL). Used to answer "does this
-#                            link's target still exist?" with one query, instead of stat-ing every
-#                            file through the WebDAV/FUSE mount.
+#   (no InfiniDysk mount)    InfiniDysk 2.x is asked over its admin API (INFINIDYSK_URL,
+#                            INFINIDYSK_API_KEY in .env) whether each link's target still exists.
+#                            Only InfiniDysk 1.x needed its appdata mounted at /infinidysk (below).
 #   /config    (read-write)  The append-only audit log.
 #   /media/videos (read-only) Local files some links point to (the "local" store).
 #
@@ -39,10 +39,11 @@ services:
       - type: bind
         source: /mnt/plex
         target: /mnt/plex
-      - type: bind
-        source: ${INFINIDYSK_APPDATA:-/home/iwadmin/docker/appdata/nzbdav}
-        target: /infinidysk
-        read_only: true
+      # InfiniDysk 1.x only (STORE_..._SOURCE=infinidysk_db without INFINIDYSK_URL/API_KEY):
+      # - type: bind
+      #   source: ${INFINIDYSK_APPDATA:-/home/iwadmin/docker/appdata/nzbdav}
+      #   target: /infinidysk
+      #   read_only: true
       - type: bind
         source: ./config
         target: /config

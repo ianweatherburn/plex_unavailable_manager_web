@@ -144,8 +144,9 @@ documented inline in `.env.example`. The important ones:
 | `PLEX_URL`, `PLEX_TOKEN` | Your Plex server and auth token. |
 | `LIBRARY_ROOTS` | Folders holding the Plex symlinks (default `/mnt/plex`). |
 | `TARGET_MOUNT_PREFIX` | Where the symlinks point (`/mnt/remote/nzbdav`); protected. |
-| `TARGET_SOURCE` | `infinidysk_db` (default), `webdav` or `scandir`. |
-| `INFINIDYSK_APPDATA`, `INFINIDYSK_DB` | InfiniDysk appdata on the host / inside the container. |
+| `TARGET_SOURCE` | `infinidysk_db` (default; becomes `infinidysk_api` when the API is set), `infinidysk_api`, `webdav` or `scandir`. |
+| `INFINIDYSK_URL`, `INFINIDYSK_MOUNT`, `INFINIDYSK_API_KEY` | InfiniDysk 2.x admin API (e.g. `http://192.168.0.151:3000`), the mount the links point into, and the admin API key. With URL and key set, InfiniDysk links are checked over the API (GET only). |
+| `INFINIDYSK_APPDATA`, `INFINIDYSK_DB` | InfiniDysk 1.x only: appdata on the host / inside the container. |
 | `RADARR_URL` / `RADARR_API_KEY` (+ `4K`, `SONARR…`) | *arr instances. Leave blank if unused. |
 | `MOVIE_LIBRARIES`, `TV_LIBRARIES`, `LIBRARY_MAPPINGS` | Which Plex libraries, and their *arr instance. |
 | `DEFAULT_DRY_RUN` | Practice mode on by default (recommended). |
@@ -275,8 +276,13 @@ Your `.env` on the server is local to the server and is never overwritten by
   container itself) and `PLEX_TOKEN`. Tap the pill to reconnect.
 - **"Removal is disabled: library root … overlaps protected tree …"** — `LIBRARY_ROOTS` includes the
   rclone mount or InfiniDysk's appdata. Point it at the Plex library folders only (`/mnt/plex`).
-- **"Can't read InfiniDysk"** — the appdata folder is not mounted at `/infinidysk`, or the database
-  holds fewer than `INFINIDYSK_MIN_ITEMS` items. The app refuses to guess.
+- **"Can't read InfiniDysk"** — InfiniDysk 2.x: `INFINIDYSK_URL` is wrong or unreachable from the
+  container, `INFINIDYSK_API_KEY` was rejected, or InfiniDysk lists fewer than `INFINIDYSK_MIN_ITEMS`
+  files. InfiniDysk 1.x: the appdata folder is not mounted at `/infinidysk`. The app refuses to guess.
+  `docker exec plex-unavailable-manager python -m core.safety.diag_infinidysk [link …]` shows which,
+  and what InfiniDysk knows about any link you pass it.
+- **"InfiniDysk schema check failed: unable to open database file"** after upgrading to InfiniDysk
+  2.x — 2.x no longer has `db.sqlite`. Set `INFINIDYSK_URL`, `INFINIDYSK_MOUNT` and `INFINIDYSK_API_KEY`.
 - **Every file shows "Can't verify · outside_roots"** — Plex reports paths the container doesn't
   see. Mount the library at the same path, or set `PATH_MAP`.
 - **"refusing: not a symlink" / "permission denied" on removal** — `PUID`/`PGID` don't own the
@@ -328,7 +334,7 @@ effects.
 ### Link-target stores (InfiniDysk, Torbox, Real-Debrid, local)
 
 Library symlinks can point into several stores. `TARGET_STORES` names them, and each gets a PREFIX and
-a SOURCE (`infinidysk_db`, `webdav`, `scandir` for local disk, or `retired` for a service that's gone);
+a SOURCE (`infinidysk_api` for InfiniDysk 2.x, `infinidysk_db` for 1.x, `webdav`, `scandir` for local disk, or `retired` for a service that's gone);
 see `.env.example`. A link goes to the store with the longest matching prefix; a link under no store,
 or under a store that fails its health check, is "Can't verify" and never removed. Plex's own fresh
 file check must also report the file missing. A Health scan shows links per store and warns when an
