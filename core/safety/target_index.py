@@ -296,7 +296,8 @@ class InfiniDyskApiIndex:
     "exists" only blocks a removal, a false "absent" would remove a valid link.
     """
 
-    PAGE = 1000
+    PAGE = 1000        # API maximum; used for direct folder listings
+    LOAD_PAGE = 500    # bulk load: smaller pages so progress moves steadily
 
     def __init__(self, base_url: str, mount_prefix: str, api_key: str, min_expected: int = 100,
                  client: httpx.Client | None = None, timeout: float = 20):
@@ -403,21 +404,27 @@ class InfiniDyskApiIndex:
     def _query(self, kind: str, key: str) -> bool:
         return self.item(key) is not None if kind == "id" else self._path_exists(key)
 
-    def load(self) -> int:
-        """Read every file once (Health scan). Retried once if the list changed while paging."""
+    def load(self, on_progress=None) -> int:
+        """Read every file once (Health scan). Retried once if the list changed while paging.
+        on_progress(done, total) is called after each page; total is the visible + hidden count."""
         for attempt in (1, 2):
             ids: set[str] = set()
             paths: set[str] = set()
             stable = True
+            # Both totals up front, so progress has one denominator for the whole read.
+            totals = {st: int(self._page({"limit": 1, **({"state": st} if st else {})},
+                                         "InfiniDysk file list")["total"]) for st in (None, "hidden")}
+            grand, read = sum(totals.values()), 0
+            if on_progress:
+                on_progress(0, grand)
             for state in (None, "hidden"):
-                offset, total0 = 0, None
+                offset, total0 = 0, totals[state]
                 while True:
-                    params = {"limit": self.PAGE, "offset": offset, "sort": "added", "order": "asc"}
+                    params = {"limit": self.LOAD_PAGE, "offset": offset, "sort": "added", "order": "asc"}
                     if state:
                         params["state"] = state
                     body = self._page(params, "InfiniDysk file list")
                     total = int(body["total"])
-                    total0 = total if total0 is None else total0
                     stable &= total == total0
                     for e in body["entries"]:
                         if e.get("item_id"):
@@ -425,6 +432,9 @@ class InfiniDyskApiIndex:
                         if e.get("path"):
                             paths.add(e["path"])
                     offset += len(body["entries"])
+                    read += len(body["entries"])
+                    if on_progress:
+                        on_progress(min(read, grand), grand)
                     if not body["entries"] or offset >= total:
                         break
             if stable or attempt == 2:

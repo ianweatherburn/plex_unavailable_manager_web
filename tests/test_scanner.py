@@ -134,3 +134,8 @@ def test_progress_moves_within_a_page(fake_plex, plex_client, lib, monkeypatch):
     assert counted == sorted(counted)
     assert {p.get("phase") for p in progress} >= {"Reading the library from Plex", "Checking files"}
     assert progress[-1]["done"] == progress[-1]["total"] and progress[-1]["phase"] is None
+
+
+def test_default_plex_page_is_small():
+    import core.safety.scanner as scanner
+    assert scanner.PAGE_SIZE <= 250

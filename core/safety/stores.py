@@ -188,15 +188,36 @@ class StoreRouter:
         return True if s.spec.retired else s.index.confirm_absent(target)
 
     # ── bulk helpers (Health scan) ──
-    def load(self) -> None:
+    def load(self, on_progress=None) -> None:
         """Read InfiniDysk stores (DB or API) in full (thousands of lookups follow). Unhealthy stores
-        are skipped: their targets will raise when asked."""
+        are skipped: their targets will raise when asked. on_progress(label, phase, done, total)
+        reports each step (done/total are None while there is nothing to count)."""
         for s in self.stores:
-            if isinstance(s.index, (InfiniDyskDbIndex, InfiniDyskApiIndex)) and s.health()[0] and not s.index.loaded:
-                try:
+            if not isinstance(s.index, (InfiniDyskDbIndex, InfiniDyskApiIndex)) or s.index.loaded:
+                continue
+            label = s.spec.label()
+            if on_progress:
+                on_progress(label, f"Connecting to {label}", None, None)
+            if not s.health()[0]:
+                if on_progress:
+                    on_progress(label, f"{label} can't be checked: {s.health()[1]}", None, None)
+                continue
+            try:
+                if isinstance(s.index, InfiniDyskApiIndex):
+                    s.index.load(on_progress=(lambda d, t, label=label: on_progress(
+                        label, f"Reading {label}'s file list", d, t)) if on_progress else None)
+                else:
+                    if on_progress:
+                        on_progress(label, f"Reading {label}'s database", None, None)
                     s.index.load()
-                except TargetIndexError as e:
-                    s._health = (False, str(e))
+            except TargetIndexError as e:
+                s._health = (False, str(e))
+                if on_progress:
+                    on_progress(label, f"{label} can't be checked: {e}", None, None)
+                continue
+            if on_progress:
+                n = len(s.index._ids or ())
+                on_progress(label, None, n, n)
 
     def prefetch(self, targets) -> None:
         by_store: dict[str, list[str]] = {}

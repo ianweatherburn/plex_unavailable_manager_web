@@ -872,12 +872,21 @@ class JobManager:
                 index = self.target_index()
                 for sec in sections:
                     job._record("scan_progress", {"library": sec["title"], "done": 0, "total": None,
-                                                  "problems": 0, "files": 0,
-                                                  "phase": "Reading InfiniDysk's file list"})
-                index.load()                      # InfiniDysk read once; WebDAV/folders are prefetched
-                for sec in sections[1:]:
-                    job._record("scan_progress", {"library": sec["title"], "done": 0, "total": None,
                                                   "problems": 0, "files": 0, "phase": "Queued"})
+                last = [0.0]
+
+                def store_progress(label, phase, done, total):
+                    # Throttled like the library bars; the first and last step of a store always go out.
+                    now = time.monotonic()
+                    edge = done is None or done == total
+                    if not edge and now - last[0] < 0.25:
+                        return
+                    last[0] = now
+                    job._record("scan_progress", {"library": label, "kind": "store", "unit": "files",
+                                                  "done": done or 0, "total": total, "problems": 0,
+                                                  "phase": phase})
+
+                index.load(on_progress=store_progress)   # InfiniDysk read once; WebDAV/folders are prefetched
                 guard = FsGuard(self.config.library_roots, self.mapper, index,
                                 forbidden=self.config.protected_paths, cache_roots=True)
                 for sec in sections:

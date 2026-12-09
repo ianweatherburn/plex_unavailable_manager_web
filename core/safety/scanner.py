@@ -17,7 +17,7 @@ from .classification import VersionClass, classify_from_disk
 from .fs_guard import FsGuard
 from .plex_guard import PlexClient, parse_item
 
-PAGE_SIZE = 2000
+PAGE_SIZE = 200   # Plex items per request: small enough that the bar moves every second or so
 PROGRESS_EVERY_S = 0.25   # progress events while a page is being checked, at most this often
 TYPE_MOVIE, TYPE_SHOW, TYPE_EPISODE = 1, 2, 4
 
@@ -144,18 +144,6 @@ def scan_section(plex: PlexClient, fs: FsGuard, section: dict, on_progress: Prog
     tally = _Tally(fs, library, kind)
     rows, stats = tally.rows, tally.stats
 
-    tops: dict[int, dict] = {}
-    if kind == "show":   # one listing for show titles/years/posters
-        start = 0
-        while True:
-            page, total = plex.section_page(sid, TYPE_SHOW, start, page_size)
-            for m in page:
-                tops[int(m["ratingKey"])] = {"title": m.get("title"), "year": m.get("year"), "thumb": m.get("thumb"),
-                                             "guid": m.get("guid")}
-            start += len(page)
-            if not page or start >= total:
-                break
-
     last_emit = [0.0]
 
     def emit(done, total, unit="items", phase=None, force=False):
@@ -168,6 +156,19 @@ def scan_section(plex: PlexClient, fs: FsGuard, section: dict, on_progress: Prog
         if unit != "items":
             ev["unit"] = unit
         on_progress(ev)
+
+    tops: dict[int, dict] = {}
+    if kind == "show":   # one listing for show titles/years/posters
+        start = 0
+        while True:
+            emit(start, None, phase=f"Reading show titles from Plex ({start:,} so far)", force=True)
+            page, total = plex.section_page(sid, TYPE_SHOW, start, page_size)
+            for m in page:
+                tops[int(m["ratingKey"])] = {"title": m.get("title"), "year": m.get("year"), "thumb": m.get("thumb"),
+                                             "guid": m.get("guid")}
+            start += len(page)
+            if not page or start >= total:
+                break
 
     def scan_items(raw_items, base=0, total=None, per_item=True):
         items = [parse_item(raw) for raw in raw_items]

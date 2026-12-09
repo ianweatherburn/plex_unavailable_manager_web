@@ -1439,7 +1439,7 @@
   function renderBars(bars) {
     $("#health-bars").innerHTML = Object.entries(bars).map(([lib, b]) => {
       const pct = b.total ? Math.round((b.done / b.total) * 100) : 0;
-      const unit = b.unit === "shows" ? "shows" : "items";
+      const unit = b.unit || "items";
       const done = b.total && b.done >= b.total;
       const count = b.total == null ? "" : `${b.done.toLocaleString()} of ${b.total.toLocaleString()} ${unit}`;
       const phase = done ? "" : (b.phase || (b.total == null ? "Waiting…" : ""));
@@ -1453,7 +1453,7 @@
     health.following = jobId;
     health.lastRun = null;
     const bars = {};
-    (libraries || [...health.selected]).forEach((l) => { bars[l] = { done: 0, total: null }; });
+    (libraries || [...health.selected]).forEach((l) => { bars[l] = { done: 0, total: null, phase: "Queued" }; });
     $("#health-setup").hidden = true;
     $("#health-progress").hidden = false;
     health.scanning = true;
@@ -1481,6 +1481,11 @@
       es.addEventListener("scan_progress", (e) => {
         track(e);
         const ev = JSON.parse(e.data);
+        if (ev.kind === "store" && !(ev.library in bars)) {
+          const rest = { ...bars };
+          Object.keys(bars).forEach((k) => delete bars[k]);
+          Object.assign(bars, { [ev.library]: {} }, rest);     // store bars go first: they run first
+        }
         bars[ev.library] = { ...(bars[ev.library] || {}), ...ev };
         found = Object.values(bars).reduce((a, b) => a + (b.problems || 0), 0);
         $("#health-found").textContent = found ? `${plural(found, "title")} with missing files so far` : "";

@@ -195,3 +195,32 @@ def test_config_legacy_single_store(monkeypatch):
     s = cfg.target_stores[0]
     assert (s.prefix, s.source, s.url, s.api_key) == (M, "infinidysk_api", URL, "secret")
     assert not [e for e in cfg.validation_errors() if "TARGET_SOURCE" in e or "store" in e]
+
+
+def test_load_reports_progress_per_page():
+    api = FakeApi(n_files=2200)
+    idx = make(api)
+    seen = []
+    idx.load(on_progress=lambda d, t: seen.append((d, t)))
+    assert seen[0] == (0, 2201 + 1)
+    assert [d for d, _ in seen] == sorted(d for d, _ in seen)
+    assert seen[-1] == (2202, 2202)
+    assert len(seen) >= 6                             # 500-file pages, not one jump
+
+
+def test_router_load_progress_events():
+    store = build_store(StoreSpec("nzbdav", M, "infinidysk_api", url=URL, api_key="k"))
+    store.index = make(FakeApi(n_files=1200))
+    events = []
+    StoreRouter([store]).load(on_progress=lambda *a: events.append(a))
+    assert events[0] == ("InfiniDysk", "Connecting to InfiniDysk", None, None)
+    assert any(p == "Reading InfiniDysk's file list" and t for _l, p, _d, t in events)
+    assert events[-1] == ("InfiniDysk", None, 1202, 1202)
+
+
+def test_router_load_progress_reports_unhealthy_store():
+    store = build_store(StoreSpec("nzbdav", M, "infinidysk_api", url=URL, api_key="k"))
+    store.index = make(FakeApi(), key="wrong")
+    events = []
+    StoreRouter([store]).load(on_progress=lambda *a: events.append(a))
+    assert "can't be checked" in events[-1][1]
