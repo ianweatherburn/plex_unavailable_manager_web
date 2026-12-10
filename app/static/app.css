@@ -202,6 +202,9 @@ a:hover { color: var(--accent-hi); }
 .item-body { padding: 58px 16px 120px; max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
 .item-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .item-actions .btn { padding: 0 10px; font-size: 14px; white-space: nowrap; }
+/* Artwork link (TMDB_SEARCH_URL): its own row on phones, beside the others on desktop. */
+.item-actions__artwork { grid-column: 1 / -1; text-decoration: none; }
+.item-actions__artwork[hidden] { display: none; }
 /* "Return to Search" is desktop only: phones use the hero "<" and the Search tab. */
 .item-actions__return { display: none; }
 .kbd { font-family: var(--sans); font-size: 11px; font-weight: 600; line-height: 1; padding: 3px 5px;
@@ -383,6 +386,8 @@ a:hover { color: var(--accent-hi); }
   .poster-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 22px 18px; }
   .hero { height: 260px; }
   .item-actions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .item-actions:has(.item-actions__artwork:not([hidden])) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .item-actions__artwork { grid-column: auto; }
   .item-actions .item-actions__return { display: inline-flex; }
   .select-bar { bottom: 20px; }
   .toast { bottom: 24px; }

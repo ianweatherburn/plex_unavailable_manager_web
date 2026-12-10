@@ -651,8 +651,21 @@
     else { art.hidden = true; art.removeAttribute("src"); }
   }
 
+  // "Artwork": open the title in TMDB Search (TMDB_SEARCH_URL), which looks it up by its Plex
+  // ratingKey (/?plex=<key>). Same window: on an iPhone home-screen app it opens in a Safari
+  // sheet with Done, which returns here.
+  const tmdbSearchUrl = (appEl.dataset.tmdbSearchUrl || "").replace(/\/+$/, "");
+  function syncArtworkLink(key) {
+    const a = $("#btn-artwork");
+    if (!a) return;
+    const first = String(key || "").split(",")[0];
+    a.hidden = !tmdbSearchUrl || !first;
+    if (!a.hidden) a.href = `${tmdbSearchUrl}/?plex=${encodeURIComponent(first)}`;
+  }
+
   function openItem(key) {
     state.itemKey = String(key);
+    syncArtworkLink(key);
     state.item = null;
     state.selected.clear();
     state.open.clear();
