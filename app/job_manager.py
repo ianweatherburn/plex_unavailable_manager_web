@@ -23,6 +23,7 @@ import re
 from datetime import datetime, timezone
 import time
 import uuid
+import zlib
 import asyncio
 import logging
 import threading
@@ -36,7 +37,7 @@ from core.pushover import PushoverClient
 from core.safety.audit import AuditEntry, AuditLog
 from core.safety.classification import VersionClass
 from core.safety.executor import BatchRequest, Executor, Selection
-from core.safety.fs_guard import FsGuard, PathMapper
+from core.safety.fs_guard import DiskState, FsGuard, PathMapper
 from core.safety.inspector import check_item, merge_checks
 from core.safety.scanner import ScanCancelled, rescan_title, row_after_removal, scan_section
 from core.safety.plex_guard import PlexClient
@@ -688,7 +689,8 @@ class JobManager:
         """Plex libraries the app is allowed to scan (MOVIE_LIBRARIES / TV_LIBRARIES)."""
         allowed = set(self.config.movie_libraries) | set(self.config.tv_libraries)
         secs = self.guarded_plex().libraries()
-        return [{"key": str(d["key"]), "title": d["title"], "type": d["type"]}
+        return [{"key": str(d["key"]), "title": d["title"], "type": d["type"],
+                 "locations": [loc["path"] for loc in d.get("Location") or [] if loc.get("path")]}
                 for d in secs if d.get("type") in ("movie", "show") and d.get("title") in allowed]
 
     def latest_scan(self) -> Optional[dict]:
@@ -707,14 +709,22 @@ class JobManager:
         out = io.StringIO()
         w = csv.writer(out)
         w.writerow(["library", "type", "title", "year", "missing_files", "episodes_affected",
-                    "seasons", "with_good_copy", "only_copy", "missing_episodes", "scanned_at"])
+                    "seasons", "with_good_copy", "only_copy", "missing_episodes", "scanned_at", "in_plex", "files"])
         for r in data.get("rows", []):
             w.writerow([r["library"], r["type"], r["title"], r.get("year") or "", r["missing_files"],
                         len(r["episodes"]) if r["type"] == "show" else "",
                         " ".join(f"S{n:02d}" for n in r.get("seasons", [])),
                         r["with_good_copy"], r["only_copy"],
                         " ".join(e["code"] for e in r["episodes"]),
-                        data.get("finished_at", "")])
+                        data.get("finished_at", ""), "yes", ""])
+        for t in data.get("orphans") or []:
+            eps = sorted({tuple(e) for x in t["links"] for e in x["episodes"]})
+            good = sum(bool(x.get("good_copy")) for x in t["links"])
+            w.writerow([t["library"], t["type"], t["title"], t.get("year") or "", len(t["links"]),
+                        len(eps) if t["type"] == "show" else "",
+                        " ".join(f"S{n:02d}" for n in sorted({s for s, _ in eps})),
+                        good, len(t["links"]) - good, " ".join(f"S{s:02d}E{e:02d}" for s, e in eps),
+                        data.get("finished_at", ""), "no", " | ".join(x["path"] for x in t["links"])])
         return out.getvalue()
 
     def _save_scan(self, result: dict) -> None:
@@ -726,6 +736,8 @@ class JobManager:
     @staticmethod
     def _scan_summary(result: dict) -> dict:
         return {
+            "orphans": sum(len(t["links"]) for t in result.get("orphans") or []),
+            "orphan_titles": len(result.get("orphans") or []),
             "titles": len(result["rows"]),
             "missing_files": sum(r["missing_files"] for r in result["rows"]),
             "unverifiable": sum(st["unverifiable"] for st in result["stats"]),
@@ -879,7 +891,7 @@ class JobManager:
     async def _run_scan(self, job: "Job", sections: List[dict]) -> None:
         started = datetime.now(timezone.utc)
         result = {"started_at": started.isoformat(), "libraries": [s["title"] for s in sections],
-                  "rows": [], "stats": [], "cancelled": False, "error": None}
+                  "rows": [], "orphans": [], "stats": [], "cancelled": False, "error": None}
         try:
             job.log(f"[SCAN] Health scan of {', '.join(result['libraries'])} (read-only).")
 
@@ -911,10 +923,22 @@ class JobManager:
                                        on_progress=lambda ev: job._record("scan_progress", ev),
                                        cancelled=lambda: job.cancelled)
                     result["rows"].extend(out["rows"])
+                    result["orphans"].extend(out["orphans"])
                     result["stats"].append(out["stats"])
                     st = out["stats"]
                     job.log(f"[SCAN] {sec['title']}: {st['files']} files in {st['items']} items; "
                             f"{st['missing']} missing in {st['titles']} titles; {st['unverifiable']} unverifiable.")
+                    for label, n in sorted((st.get("unverifiable_reasons") or {}).items(), key=lambda x: -x[1]):
+                        job.log(f"[SCAN] {sec['title']}: can't check {n} file(s) in {label}")
+                    if "orphans" in st:
+                        job.log(f"[SCAN] {sec['title']}: {st['not_in_plex']} link(s) on disk that Plex doesn't list; "
+                                f"{st['orphans']} broken, {st['orphans_unverifiable']} unverifiable.")
+                        for t in out["orphans"]:
+                            for x in t["links"]:
+                                job.log(f"[SCAN] Not in Plex, broken: {x['path']} -> {x['target']}")
+                    else:
+                        job.log(f"[WARN] {sec['title']}: Plex gave no folders for this library, so broken links "
+                                f"Plex doesn't list weren't looked for.")
 
             await asyncio.to_thread(_run)
         except ScanCancelled:
@@ -933,12 +957,12 @@ class JobManager:
             result["stores"] = self._store_report(result["stats"])
             if result["error"]:
                 job.log(f"[ERROR] {result['error']}")
-            if not result["error"] or result["rows"]:
+            if not result["error"] or result["rows"] or result["orphans"]:
                 try:
                     self._save_scan(result)
                 except OSError as e:
                     job.log(f"[WARN] Could not save scan results: {e}")
-            await job.emit("scan_result", {k: v for k, v in result.items() if k != "rows"})
+            await job.emit("scan_result", {k: v for k, v in result.items() if k not in ("rows", "orphans")})
             self._finish_job(job)
 
     # ── Remove (job) ──────────────────────────────────────────────────
@@ -993,7 +1017,7 @@ class JobManager:
         if refresh is None:
             refresh = self.get_settings()["refresh_after_removal"]
         try:
-            mode = "PRACTICE (dry run)" if dry_run else "LIVE"
+            mode = "DRY RUN" if dry_run else "LIVE"
             job.log(f"[REMOVE] {mode}: {len(req.selections)} file(s) selected.")
 
             def _execute():
@@ -1093,6 +1117,8 @@ class JobManager:
         if not payload.get("confirmed"):
             return {"ok": False, "error": "Not confirmed."}
         mode = payload.get("mode", "good")
+        if mode == "orphan":
+            return self._start_orphans(payload, actor)
         if mode not in ("good", "last"):
             return {"ok": False, "error": "Unknown mode."}
         if mode == "last" and not payload.get("acknowledge_last_versions"):
@@ -1136,7 +1162,7 @@ class JobManager:
                  "timed_out": [], "titles": []}
         all_removed, last_batch, stop_reason = [], None, None
         what = "where a good copy remains" if mode == "good" else "with LAST copies (they leave Plex)"
-        job.log(f"[BULK] {'PRACTICE (dry run)' if dry_run else 'LIVE'}: fixing {total} title(s) {what}.")
+        job.log(f"[BULK] {'DRY RUN' if dry_run else 'LIVE'}: fixing {total} title(s) {what}.")
         # One InfiniDysk handle for the whole run: direct per-file lookups, nothing read in bulk. Each
         # link still gets a fresh lookup (confirm_absent) immediately before it is removed.
         index = self.target_index()
@@ -1246,6 +1272,228 @@ class JobManager:
             await job.emit("bulk_summary", {**tally, "dry_run": dry_run, "stopped": str(e), "arr": None})
         finally:
             self._finish_job(job)
+
+    # ── Broken links Plex doesn't list (job) ──────────────────────────
+
+    def _start_orphans(self, payload: dict, actor: str) -> dict:
+        """Remove the "Not in Plex" links of the chosen titles. Only links found by the saved scan can be
+        named (by library + folder), and each is checked again right before it is removed."""
+        latest = self.latest_scan() or {}
+        wanted = {(str(t.get("library")), str(t.get("folder"))) for t in payload.get("titles", [])}
+        rows = [t for t in latest.get("orphans") or [] if (t["library"], t["folder"]) in wanted]
+        if not rows:
+            return {"ok": False, "error": "No matching titles to fix."}
+        stores = latest.get("stores") or {}
+        touched = sorted({n for t in rows for n in t.get("stores") or [] if (stores.get(n) or {}).get("suspect")})
+        if set(touched) - set(payload.get("acknowledge_stores") or []):
+            return {"ok": False, "error": "Confirm you've checked " + ", ".join(touched)
+                    + " is working: an unusually large share of its links look missing."}
+        dry_run = self.config.default_dry_run if payload.get("dry_run") is None else bool(payload["dry_run"])
+        redownload = bool(payload.get("redownload")) and self.config.search_after_purge_mode != "off"
+        settings = self.get_settings()
+        refresh = settings["refresh_after_removal"] if payload.get("refresh") is None else bool(payload["refresh"])
+        background = settings["background_arr"] if payload.get("background") is None else bool(payload["background"])
+        job = self.new_job("bulk")
+        self._active_job = job
+        job.actor = actor
+        self._log_access(job, actor)
+        asyncio.ensure_future(self._run_orphans(job, rows, dry_run, redownload, refresh, background))
+        return {"ok": True, "job_id": job.id, "titles": len(rows), "dry_run": dry_run, "mode": "orphan"}
+
+    @staticmethod
+    def _orphan_label(row: dict, link: dict) -> str:
+        eps = link["episodes"]
+        return f"{row['title']} S{eps[0][0]:02d}E{eps[0][1]:02d}" if eps else row["title"]
+
+    async def _run_orphans(self, job: "Job", rows: List[dict], dry_run: bool, redownload: bool,
+                           refresh: bool, background: bool) -> None:
+        total, batch_id = len(rows), uuid.uuid4().hex[:12]
+        tally = {"done": 0, "total": total, "removed": 0, "skipped": 0, "errors": 0, "left_other": 0,
+                 "mode": "orphan", "fixed_titles": 0, "nothing_to_do": 0, "dry_run": dry_run,
+                 "timed_out": [], "titles": []}
+        cleaned, stop_reason, arr_note = [], None, None
+        job.log(f"[BULK] {'DRY RUN' if dry_run else 'LIVE'}: removing broken links Plex doesn't list, {total} title(s).")
+        index = self.target_index()
+        guard = self.fs_guard(index)
+
+        def _one(row):
+            """Returns (links gone from disk, removed here, left alone, first error)."""
+            gone, removed, skipped = [], [], 0
+            for link in row["links"]:
+                if job.cancelled:
+                    break
+                label = self._orphan_label(row, link)
+                job._record("bulk_step", {"state": "active", "text": f"Checking {posixpath.basename(link['path'])}"})
+                entry = AuditEntry(batch_id=batch_id, dry_run=dry_run, actor=f"{getattr(job, 'actor', 'web')}-bulk",
+                                   library=row["library"], item_title=label, part_paths=[link["path"]])
+                probe = guard.probe(link["path"])
+                entry.classification = probe.state.value
+                entry.link_targets = [probe.link_target] if probe.link_target else []
+                if probe.state is DiskState.ABSENT:
+                    entry.plex_result = "skipped: already gone from disk"
+                    gone.append(link)
+                    skipped += 1
+                elif probe.state is not DiskState.DANGLING_LINK:
+                    why = "the link works again" if probe.state is DiskState.LIVE_LINK else (probe.detail or probe.state.value)
+                    entry.plex_result = f"skipped: {why}"
+                    if probe.state is DiskState.LIVE_LINK:
+                        gone.append(link)            # not broken any more: off the list
+                    skipped += 1
+                else:
+                    # Asks the store again, uncached, right before the unlink; only symlinks are ever removed.
+                    try:
+                        ok, msg = guard.unlink_dangling(link["path"], dry_run)
+                    except OSError as e:
+                        ok, msg = False, f"{type(e).__name__}: {e.strerror or e}"
+                    entry.disk_action = msg
+                    if not ok:
+                        entry.error, entry.plex_result = msg, "error"
+                        self.audit.record(entry)
+                        job.log(f"[ERROR] {label}: {msg}")
+                        return gone, removed, skipped, f"{label}: {msg}"
+                    entry.plex_result = "DRY: would remove link (not in Plex)" if dry_run else "link removed (not in Plex)"
+                    removed.append(link)
+                    gone.append(link)
+                self.audit.record(entry)
+                job.log(f"[BULK] {label}: {entry.disk_action or entry.plex_result}")
+            return gone, removed, skipped, None
+
+        try:
+            ok, why = await asyncio.to_thread(self.storage_ok, index)
+            if not ok:
+                stop_reason = f"storage check failed: {why}"
+            for i, row in enumerate([] if stop_reason else rows):
+                if job.cancelled:
+                    stop_reason = "Stopped by you."
+                    break
+                job._record("bulk_progress", {**tally, "index": i, "title": row["title"],
+                                              "library": row["library"], "phase": "working"})
+                gone, removed, skipped, error = await asyncio.to_thread(_one, row)
+                tally["removed"] += len(removed)
+                tally["skipped"] += skipped
+                left = len(row["links"]) - len(gone)
+                if removed:
+                    cleaned.append((row, removed))
+                    codes = sorted({f"S{s:02d}E{e:02d}" for x in removed for s, e in x["episodes"]})
+                    tally["titles"].append({"title": row["title"], "year": row.get("year"), "library": row["library"],
+                                            "files": len(removed), "episodes": codes,
+                                            "fixed": None if dry_run else not left, "remaining": left})
+                if gone and not dry_run:
+                    self._drop_orphans(job, row, gone)
+                    tally["fixed_titles"] += not left
+                if error:
+                    tally["errors"] += 1
+                    stop_reason = f"{error}. Stopped to be safe."
+                    break
+                if job.cancelled:
+                    stop_reason = "Stopped by you."
+                    break
+                tally["done"] = i + 1
+                job._record("bulk_progress", {**tally, "index": i + 1, "title": row["title"],
+                                              "library": row["library"], "phase": "done"})
+            if cleaned and (redownload or refresh):
+                names = " and ".join(sorted({self._orphan_arr(r) for r, _ in cleaned}))
+                if dry_run:
+                    arr_note = (f"Would {'queue' if background else 'ask'} {names} to "
+                                f"{'rescan and search' if redownload else 'rescan'}.")
+                else:
+                    job._record("bulk_progress", {**tally, "index": tally["done"], "title": "", "library": "",
+                                                  "phase": "arr", "arr_name": names})
+                    arr_note = await self._orphans_arr(job, batch_id, cleaned, redownload, background, names)
+            if stop_reason:
+                job.log(f"[WARN] Bulk fix stopped: {stop_reason}")
+            await job.emit("bulk_summary", {**tally, "stopped": stop_reason, "arr": arr_note})
+        except Exception as e:
+            logger.exception("orphan fix failed")
+            job.log(f"[ERROR] Bulk fix failed: {e}")
+            await job.emit("bulk_summary", {**tally, "stopped": str(e), "arr": None})
+        finally:
+            self._finish_job(job)
+
+    def _drop_orphans(self, job: "Job", row: dict, links: List[dict]) -> None:
+        """Take links that are no longer a problem off the saved Health list."""
+        latest = self.latest_scan()
+        if not latest:
+            return
+        gone, keep = {x["path"] for x in links}, []
+        for t in latest.get("orphans") or []:
+            if (t["library"], t["folder"]) == (row["library"], row["folder"]):
+                t = {**t, "links": [x for x in t["links"] if x["path"] not in gone]}
+                if not t["links"]:
+                    continue
+            keep.append(t)
+        latest["orphans"] = keep
+        prev = latest.get("summary") or {}
+        latest["summary"] = self._scan_summary(latest)
+        if not any((t["library"], t["folder"]) == (row["library"], row["folder"]) for t in keep):
+            self._add_resolved(latest["summary"], prev, [{**row, "missing_files": len(row["links"])}])
+        latest["updated_at"] = datetime.now(timezone.utc).isoformat()
+        try:
+            self._save_scan(latest)
+        except OSError as e:
+            job.log(f"[WARN] Could not update the Health list: {e}")
+
+    @staticmethod
+    def _orphan_arr(row: dict) -> str:
+        return "Sonarr" if row["type"] == "show" else "Radarr"
+
+    @staticmethod
+    def _orphan_key(row: dict) -> int:
+        """Stable stand-in for the Plex rating key these titles don't have (negative: never a real one)."""
+        return -1 - zlib.crc32(f"{row['library']}\n{row['folder']}".encode("utf-8"))
+
+    async def _orphans_arr(self, job: "Job", batch_id: str, cleaned: list, redownload: bool,
+                           background: bool, names: str) -> str:
+        """Radarr/Sonarr follow-up. Titles are matched by their folder, as Plex can't be asked about them.
+        Only what has no other working copy on disk is searched for; the rest is just refreshed."""
+        groups: Dict[bool, list] = {False: [], True: []}
+        for row, links in cleaned:
+            lost = [x for x in links if x["video"] and not x.get("good_copy")]
+            episodes = sorted({tuple(e) for x in lost for e in x["episodes"]})
+            search = redownload and bool(episodes if row["type"] == "show" else lost)
+            groups[search].append((row, links, episodes if search else []))
+        notes = []
+        for search, items in groups.items():
+            if not items:
+                continue
+            affected, seasons, episodes, files = {}, {}, {}, {}
+            for row, links, eps in items:
+                key = self._orphan_key(row)
+                paths = [x["path"] for x in links]
+                folder = posixpath.basename(row["folder"]) if row["type"] == "show" else None
+                # Movies are matched by the {tmdb-…} in their folder name, read from a file path.
+                media = [] if folder else [_ArrMedia([_ArrPart(p) for p in paths])]
+                affected[key] = (_ArrTarget(row["title"], row.get("year"), media, folder=folder), row["library"])
+                files[key] = paths
+                if eps:
+                    episodes[key], seasons[key] = set(eps), {s for s, _ in eps}
+                if background:
+                    arr = self._orphan_arr(row)
+                    tid, merged = self.arr_queue.enqueue(
+                        library=row["library"], top_key=key, kind=row["type"], title=row["title"], arr=arr,
+                        redownload=search, seasons=sorted(seasons.get(key, set())), episodes=eps, files=len(paths),
+                        batch_id=batch_id, target={"title": row["title"], "year": row.get("year"), "folder": folder,
+                                                   "files": [] if folder else paths, "removed": paths})
+                    job.log(f"[QUEUE] {row['title']} ({row['library']}): {'added to the waiting' if merged else 'queued'} "
+                            f"{arr} task #{tid} ({'refresh and re-download' if search else 'refresh'}).")
+            if background:
+                continue
+            note, _state, confirmed = await self._arr_core(job, affected, seasons, episodes, search, files)
+            attention = []
+            for row, _links, _eps in items:
+                key = self._orphan_key(row)
+                text, st = self._title_note(note, self._orphan_arr(row), confirmed.get(key))
+                if st == "attention":
+                    attention.append(f"{row['title']}: {text}")
+                self.audit.record(AuditEntry(batch_id=batch_id, dry_run=False, actor="web", library=row["library"],
+                                             item_title=row["title"], arr_action=text, plex_result="arr follow-up"))
+            notes.append(" ".join(attention) if attention
+                         else note.replace("{arr}", " and ".join(sorted({self._orphan_arr(r) for r, _l, _e in items}))))
+        if background:
+            self._queue_wake()
+            return (f"Queued for {names} ({'refresh and re-download' if groups[True] else 'refresh'}) · "
+                    "runs in the background. Follow it in Activity.")
+        return ". ".join(notes)
 
     @staticmethod
     def _episode_codes(outcomes) -> List[str]:
@@ -1569,7 +1817,8 @@ class JobManager:
             tg = t["target"] or {}
             removed_files[t["top_key"]] = list(tg.get("removed") or [])
             target = _ArrTarget(tg.get("title") or t["title"], tg.get("year"),
-                                [_ArrMedia([_ArrPart(f) for f in tg.get("files") or []])] if tg.get("files") else [])
+                                [_ArrMedia([_ArrPart(f) for f in tg.get("files") or []])] if tg.get("files") else [],
+                                folder=tg.get("folder"))
             affected[t["top_key"]] = (target, t["library"])
             if t["seasons"]:
                 seasons[t["top_key"]] = set(t["seasons"])
@@ -1671,7 +1920,7 @@ class JobManager:
                             f"{title}{f' ({year})' if year else ''}"
                         )
             else:
-                item_id = await self.arr.search_sonarr(arr_instance, title, year)
+                item_id = await self._find_series(arr_instance, title, year, media_obj)
                 if item_id:
                     command_id = await self.arr.trigger_sonarr_rescan(arr_instance, item_id, title, job.log)
                     if command_id:
@@ -1739,7 +1988,7 @@ class JobManager:
             tmdbid = self._tmdb_for(media_obj)
             item_id = await self.arr.search_radarr(arr_instance, title, year, tmdbid)
         else:
-            item_id = await self.arr.search_sonarr(arr_instance, title, year)
+            item_id = await self._find_series(arr_instance, title, year, media_obj)
 
         if not item_id:
             job.log(f"[ARR-LOOKUP] Could not find '{title}'")
@@ -1780,6 +2029,12 @@ class JobManager:
                 ep_str = ", ".join(f"S{s:02d}E{e:02d}" for s, e in episodes) if episodes else "(none)"
                 job.log(f"[ARR-LOOKUP] Tracked series ID {item_id} ({season_count} season(s)), "
                         f"seasons: {season_str}, episodes: {ep_str}")
+
+    async def _find_series(self, arr_instance: str, title: str, year, media_obj) -> Optional[int]:
+        folder = getattr(media_obj, "folder", None)
+        if isinstance(folder, str) and folder:
+            return await self.arr.search_sonarr(arr_instance, title, year, folder=folder)
+        return await self.arr.search_sonarr(arr_instance, title, year)
 
     def _tmdb_for(self, media_obj) -> Optional[str]:
         try:
@@ -2091,8 +2346,9 @@ class _ArrMedia:
 class _ArrTarget:
     """Minimal stand-in for a plexapi Movie/Show, carrying only what the v2 ARR flow reads."""
 
-    def __init__(self, title: str, year, media: list):
+    def __init__(self, title: str, year, media: list, folder: Optional[str] = None):
         self.title = title
+        self.folder = folder      # show folder name on disk, when that's all we know the show by
         if year:
             self.year = year  # the v2 helpers test hasattr(obj, "year")
         self.media = media

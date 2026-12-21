@@ -6,7 +6,9 @@ library symlink plus an in-memory lookup in the InfiniDysk index. Plex is never 
 files and nothing is read through the WebDAV mount. Nothing is changed.
 
 Only files confirmed missing (broken link, or nothing on disk) become result rows; files that
-cannot be verified are counted separately so a configuration problem is still visible.
+cannot be verified are counted separately, by reason, so a configuration problem is still visible.
+
+Then the library's own folders are walked for broken links Plex doesn't list at all (see orphans.py).
 """
 from __future__ import annotations
 
@@ -14,7 +16,8 @@ import time
 from typing import Any, Callable
 
 from .classification import VersionClass, classify_from_disk
-from .fs_guard import FsGuard
+from .fs_guard import DiskState, FsGuard
+from .orphans import find_orphans
 from .plex_guard import PlexClient, parse_item
 
 PAGE_SIZE = 200   # Plex items per request: small enough that the bar moves every second or so
@@ -22,17 +25,38 @@ PROGRESS_EVERY_S = 0.25   # progress events while a page is being checked, at mo
 TYPE_MOVIE, TYPE_SHOW, TYPE_EPISODE = 1, 2, 4
 
 ProgressFn = Callable[[dict], None]
+_VERIFIED = (DiskState.LIVE_LINK, DiskState.REGULAR_FILE, DiskState.DANGLING_LINK, DiskState.ABSENT)
 
 
 class ScanCancelled(Exception):
     pass
 
 
-def _media_verdicts(fs: FsGuard, item) -> list[tuple[VersionClass, list[str | None]]]:
+_REASONS = {
+    DiskState.OUTSIDE_ROOTS: "outside your library folders",
+    DiskState.UNMAPPABLE: "no PATH_MAP entry for this path",
+    DiskState.ROOT_UNREADABLE: "library folder not readable",
+    DiskState.UNKNOWN: "link target can't be checked",
+}
+
+
+def _unverifiable_reason(probe) -> str:
+    """Grouping label, e.g. "/mnt/ISENGARD/media: outside your library folders"."""
+    path = (probe.link_target if probe.state is DiskState.UNKNOWN else None) or probe.plex_path
+    folder = "/".join(path.split("/")[:-1][:4]) or "/"
+    return f"{folder}: {_REASONS.get(probe.state, 'not a file')}"
+
+
+def _media_verdicts(fs: FsGuard, item, reasons: dict | None = None) -> list[tuple[VersionClass, list[str | None]]]:
     """Per version: its class and the store each of its parts links into (None = not a link)."""
     out = []
     for m in item.media:
         probes = [fs.probe(p.file) for p in m.parts]
+        if reasons is not None:
+            bad = next((p for p in probes if p.state not in _VERIFIED), None)
+            if bad is not None:
+                label = _unverifiable_reason(bad)
+                reasons[label] = reasons.get(label, 0) + 1
         out.append((classify_from_disk(probes)[0], [fs.store_of(p.link_target) for p in probes if p.link_target]))
     return out
 
@@ -48,7 +72,7 @@ class _Tally:
         self._avail: dict[Any, set] = {}
         self._only: list[tuple[int, Any, str | None]] = []
         self.stats = {"library": library, "type": kind, "items": 0, "files": 0, "missing": 0, "unverifiable": 0,
-                      "stores": {}}
+                      "unverifiable_reasons": {}, "stores": {}}
 
     def _ident(self, item, top: dict):
         if item.type == "episode":
@@ -59,7 +83,7 @@ class _Tally:
         return item.guid if item.guid and str(item.guid).startswith("plex://") else None
 
     def record(self, item, top_key: int, top: dict, code: str | None) -> None:
-        pairs = _media_verdicts(self.fs, item)
+        pairs = _media_verdicts(self.fs, item, self.stats["unverifiable_reasons"])
         ident = self._ident(item, top)
         if ident is not None and any(v is VersionClass.AVAILABLE for v, _ in pairs):
             self._avail.setdefault(ident, set()).add(top_key)
@@ -139,11 +163,12 @@ class _Tally:
 
 def scan_section(plex: PlexClient, fs: FsGuard, section: dict, on_progress: ProgressFn,
                  cancelled: Callable[[], bool], page_size: int = PAGE_SIZE) -> dict[str, Any]:
-    """Scan one library. section = {"key", "title", "type": "movie"|"show"}."""
+    """Scan one library. section = {"key", "title", "type": "movie"|"show", "locations": [folders]}."""
     sid, library, kind = int(section["key"]), section["title"], section["type"]
     tally = _Tally(fs, library, kind)
     rows, stats = tally.rows, tally.stats
 
+    known: set = set()      # every file Plex lists here, as a local path
     last_emit = [0.0]
 
     def emit(done, total, unit="items", phase=None, force=False):
@@ -172,6 +197,7 @@ def scan_section(plex: PlexClient, fs: FsGuard, section: dict, on_progress: Prog
 
     def scan_items(raw_items, base=0, total=None, per_item=True):
         items = [parse_item(raw) for raw in raw_items]
+        known.update(fs.mapper.to_local(p.file) for it in items for m in it.media for p in m.parts)
         if per_item:
             emit(base, total, phase="Looking up link targets", force=True)
         fs.prefetch([p.file for it in items for m in it.media for p in m.parts])   # WebDAV folders in parallel
@@ -206,7 +232,23 @@ def scan_section(plex: PlexClient, fs: FsGuard, section: dict, on_progress: Prog
                        per_item=False)
             emit(i, len(keys), unit="shows", force=i == len(keys))
 
-    return {"stats": stats, "rows": tally.finish()}
+    result = {"stats": stats, "rows": tally.finish(), "orphans": []}
+    if section.get("locations"):
+        phase = "Looking for broken links Plex doesn't list"
+        done = stats["items"] if not per_show else len(tops)
+        emit(done, done, phase=phase, force=True)
+        found = find_orphans(fs, section, known, cancelled, ScanCancelled,
+                             on_progress=lambda n, bad: emit(done, done, phase=f"{phase} ({n:,} checked, {bad:,} found)"))
+        for name, c in found["stores"].items():      # they count towards a store's "looks missing" share
+            s = stats["stores"].setdefault(name, {"links": 0, "missing": 0})
+            s["links"] += c["links"]
+            s["missing"] += c["missing"]
+        stats["orphans"] = found["links"]
+        stats["not_in_plex"] = found["checked"]
+        stats["orphans_unverifiable"] = found["unverifiable"]
+        result["orphans"] = found["titles"]
+        emit(done, done, force=True)
+    return result
 
 
 def rescan_title(plex: PlexClient, fs: FsGuard, row: dict) -> dict | None:

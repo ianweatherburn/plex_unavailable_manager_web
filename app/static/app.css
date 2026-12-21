@@ -270,7 +270,7 @@ a:hover { color: var(--accent-hi); }
 .sheet__actions .btn { min-height: 50px; }
 .tag { font-size: 11px; font-weight: 700; letter-spacing: .06em; padding: 4px 8px; border-radius: 6px; }
 .tag--live { background: #3b1d1a; color: var(--bad-mid); }
-.tag--practice { background: #3a2c08; color: var(--accent-text); }
+.tag--dry { background: #3a2c08; color: var(--accent-text); }
 .rv-group { display: flex; flex-direction: column; gap: 8px; }
 .rv-group:empty { display: none; }
 .rv-group__title { font-size: 12px; font-weight: 700; letter-spacing: .05em; }
@@ -333,7 +333,7 @@ a:hover { color: var(--accent-hi); }
 .act__icon { width: 36px; height: 36px; border-radius: 18px; flex-shrink: 0; display: flex; align-items: center;
   justify-content: center; font-size: 15px; font-weight: 700; }
 .act__icon--removed { background: #3b1d1a; color: var(--bad-mid); }
-.act__icon--practice { background: #3a2c08; color: var(--accent-text); }
+.act__icon--dry { background: #3a2c08; color: var(--accent-text); }
 .act__icon--skipped { background: var(--surface-2); color: var(--text-2); }
 .act__body { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; }
 .act__top { display: flex; justify-content: space-between; gap: 8px; }
@@ -422,11 +422,18 @@ a:hover { color: var(--accent-hi); }
 .hrow__miss { font-size: 13px; color: var(--bad-mid); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hrow__sub { font-size: 12px; color: var(--muted); }
 .hrow .ep__chev { transform: rotate(-90deg); }
+.hrow--orphan { display: block; }
+.hrow--orphan summary { display: flex; gap: 12px; align-items: center; cursor: pointer; list-style: none; padding: 4px; }
+.hrow--orphan summary::-webkit-details-marker { display: none; }
+.hrow--orphan[open] .ep__chev { transform: none; }
+.hrow__links { margin: 8px 4px 4px; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; font-size: 12px; overflow-wrap: anywhere; }
+.hrow__links .muted { display: block; font-size: 11px; }
 
 /* Health bulk fix */
 .bulk-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 12px 0 4px; }
 .bulk-row[hidden] { display: none; }
 .bulk-row .btn { min-width: 0; white-space: normal; line-height: 1.25; }
+.bulk-row__wide { grid-column: 1 / -1; }
 .bulk-row--one { grid-template-columns: 1fr; }
 @media (max-width: 360px) { .bulk-row { grid-template-columns: 1fr; } }
 #health-bulk { margin-bottom: 16px; display: flex; flex-direction: column; gap: 10px; }

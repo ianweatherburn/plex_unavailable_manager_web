@@ -10,7 +10,7 @@
 
   <div id="mode-banner" class="mode-banner" hidden>
     <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l9 16H3z"/><path d="M12 10v4"/><path d="M12 17h.01"/></svg>
-    <span>Practice mode: nothing will be removed</span>
+    <span>Dry Run: nothing will be removed</span>
     <button type="button" class="mode-banner__btn" data-nav="settings">Change</button>
   </div>
 
@@ -198,7 +198,7 @@
       </header>
 
       <div class="card" id="health-setup">
-        <p class="card__lede">Finds every title whose files Plex lists but which are missing from disk. Pick the libraries to scan. Nothing is changed.</p>
+        <p class="card__lede">Finds every title whose files Plex lists but which are missing from disk, and broken links on disk that Plex no longer lists. Pick the libraries to scan. Nothing is changed.</p>
         <div class="chips chips--wrap" id="health-libs" aria-label="Libraries to scan"></div>
         <p class="muted small" id="health-note">Usually under a minute; very large libraries can take a few minutes. It keeps running if you leave this screen.</p>
         <button type="button" class="btn btn--primary btn--block" id="btn-scan">Start scan</button>
@@ -233,6 +233,7 @@
         <div class="bulk-row" id="bulk-row" hidden>
           <button type="button" class="btn btn--primary" id="btn-bulk" data-mode="good" hidden></button>
           <button type="button" class="btn btn--danger" id="btn-bulk-last" data-mode="last" hidden></button>
+          <button type="button" class="btn btn--primary" id="btn-bulk-orphan" data-mode="orphan" hidden></button>
         </div>
         <div class="chips" id="health-filter"></div>
         <div id="health-list" class="health-list"></div>
@@ -265,7 +266,7 @@
       <div class="chips" id="act-filters">
         <button type="button" class="chip is-on" data-filter="all">All</button>
         <button type="button" class="chip" data-filter="removed">Removals</button>
-        <button type="button" class="chip" data-filter="practice">Practice runs</button>
+        <button type="button" class="chip" data-filter="dry">Dry Runs</button>
         <button type="button" class="chip" data-filter="skipped">Skipped</button>
       </div>
       <div id="activity-list" class="activity-list"></div>
@@ -276,10 +277,10 @@
       <h1 id="set-title" class="h1">Settings</h1>
       <label class="setting">
         <span class="setting__text">
-          <span class="setting__title">Practice mode</span>
+          <span class="setting__title">Dry Run</span>
           <span class="muted">Shows what would be removed without changing anything.</span>
         </span>
-        <input type="checkbox" id="practice-toggle" class="switch" />
+        <input type="checkbox" id="dry-run-toggle" class="switch" />
       </label>
       <label class="setting" id="set-redownload-row">
         <span class="setting__text">

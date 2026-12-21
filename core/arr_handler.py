@@ -91,13 +91,20 @@ class ArrHandler:
         except Exception:
             return None
 
-    async def search_sonarr(self, arr_instance: str, title: str, year: str = None) -> Optional[int]:
-        """Find a series in Sonarr and return its ID."""
+    async def search_sonarr(self, arr_instance: str, title: str, year: str = None,
+                            folder: str = None) -> Optional[int]:
+        """Find a series in Sonarr and return its ID. `folder` (the show's folder name on disk) is matched
+        first when given: folder names drop characters like ":" that Sonarr's titles keep."""
         base_url, api_key = self._conf(arr_instance)
         if not base_url:
             return None
         try:
             series_list = self._get_json(base_url, api_key, "/api/v3/series")
+            if folder:
+                for series in series_list:
+                    path = str(series.get("path") or "").replace("\\", "/").rstrip("/")
+                    if path and os.path.basename(path).casefold() == folder.casefold():
+                        return series.get("id")
             for series in series_list:
                 series_title = series.get("title", "")
                 series_year = str(series.get("year", ""))

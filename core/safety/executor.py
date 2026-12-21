@@ -1,4 +1,4 @@
-"""Ordered, dry-run-aware execution of a confirmed removal batch.
+"""Ordered, Dry Run aware execution of a confirmed removal batch.
 
 Per selected media version, in order:
   1. fresh Plex read with checkFiles=1 (never cached check data). If Plex doesn't answer within

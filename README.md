@@ -21,14 +21,14 @@ symlinks into an InfiniDysk/NZBDav WebDAV mount. Works on desktop and as an iPho
    needs a checkbox). Choose whether Radarr/Sonarr should re-download. Tap **Remove**.
 5. **Watch** each episode go through *confirm missing → remove broken link → clear from Plex →
    re-download*. The raw log is still there under *Technical log*.
-6. **Activity** lists every run from the audit log, practice runs included, with CSV export.
+6. **Activity** lists every run from the audit log, Dry Runs included, with CSV export.
 
 **Health** (its own tab) scans whole libraries for titles whose files Plex lists but which are
 missing from disk. Pick the libraries, start the scan, and it reports one row per title per
 library (missing file count, affected seasons/episodes, whether a good copy remains), with a CSV
 export. It is read-only, runs on the server (you can leave the screen), and can be stopped; it
 uses the same disk + InfiniDysk check as a single title, so Plex is never asked to check files.
-Tap a row to open that title and fix it as usual; after a real (not practice) removal the title is
+Tap a row to open that title and fix it as usual; after a real (not Dry Run) removal the title is
 re-checked and drops off the list once nothing is missing (or its counts update if some files are
 left), so you can work down the list. **⚠️ Fix N titles with Good Copy** (above the list, follows the
 library filter) asks once, then works through those titles in the background, one at a time, with a
@@ -36,15 +36,27 @@ progress bar and a Stop button: each title is re-checked and only missing files 
 movie still has a good copy are removed, so nothing leaves Plex; only-copy episodes are left for you.
 **☠️ Fix N titles with Last Copy** is its counterpart: it removes only the missing files that
 are a movie's or episode's last copy (so they leave Plex), and needs an extra "I understand" tick.
-Practice mode is respected, and Radarr/Sonarr (if switched on in the prompt) is asked once at the
+Dry Run is respected, and Radarr/Sonarr (if switched on in the prompt) is asked once at the
 end. If Plex is slow to check a title's files just before removal (it reads every file, good copies
 included, through the storage mount), the waiting step shows a running timer; after
 `PLEX_CHECK_TIMEOUT` (default 60 s) that title is left alone and a bulk run moves on to the next one.
-Only the latest scan is kept
-(`/config/scan-latest.json`). Files that can't be verified are counted in the summary but not
-listed.
 
-**Practice mode** (Settings) runs the whole flow without changing anything; a banner shows while it
+**👻 Not in Plex.** Plex stops listing a file once it has noticed it is gone and emptied its trash, but
+the broken link stays in the library folder. After reading Plex's list, the scan therefore also walks
+the library's own folders (the ones configured in Plex, inside `LIBRARY_ROOTS`) and lists every broken
+link Plex doesn't know about, grouped by title; tap one to see the files. **Fix N titles Not in Plex**
+checks each link again (the store is asked afresh right before each delete), deletes the link only, and
+then has Radarr/Sonarr rescan. With re-download on, it searches only for movies and episodes with no
+other working copy in the same title folder. Shows are matched to Sonarr by folder name, movies to
+Radarr by the `{tmdb-…}` in the folder name. Plex can't act as a second check here, as it does for the
+other fixes, so the target store's answer decides: a store that can't be reached never counts as
+"missing", and one with an unusually large share of missing links needs an extra tick first.
+
+Only the latest scan is kept
+(`/config/scan-latest.json`). Files that can't be verified are counted in the summary, grouped
+by folder and reason, but not listed.
+
+**Dry Run** (Settings) runs the whole flow without changing anything; a banner shows while it
 is on. It starts on (`DEFAULT_DRY_RUN=true`) and is remembered per device.
 
 **Re-download after removal** (Settings) sets whether the review sheet's "Re-download with
@@ -158,7 +170,7 @@ documented inline in `.env.example`. The important ones:
 | `INFINIDYSK_APPDATA`, `INFINIDYSK_DB` | InfiniDysk 1.x only: appdata on the host / inside the container. |
 | `RADARR_URL` / `RADARR_API_KEY` (+ `4K`, `SONARR…`) | *arr instances. Leave blank if unused. |
 | `MOVIE_LIBRARIES`, `TV_LIBRARIES`, `LIBRARY_MAPPINGS` | Which Plex libraries, and their *arr instance. |
-| `DEFAULT_DRY_RUN` | Practice mode on by default (recommended). |
+| `DEFAULT_DRY_RUN` | Dry Run on by default (recommended). |
 | `SEARCH_AFTER_PURGE_MODE` | `off` hides the re-download switch. |
 | `PUSHOVER_USER_KEY`, `PUSHOVER_APP_TOKEN` | Optional rescan summaries. |
 | `PORT`, `PUID`, `PGID` | Host port (default 33400) and the symlinks' owner. |
@@ -200,7 +212,7 @@ cp .env.example .env     # fill it in
 ```
 
 Then open http://localhost:8080. Removal only works where the library symlinks and InfiniDysk's
-database are reachable, so on the Mac you will normally stay in practice mode.
+database are reachable, so on the Mac you will normally stay in Dry Run.
 
 ---
 
@@ -316,7 +328,7 @@ Your `.env` on the server is local to the server and is never overwritten by
   `DELETE /library/metadata/{id}/media/{mediaId}`.
 - **New interface.** Posters and episode stills, plain-language file status, a review sheet with
   one confirmation (plus a checkbox when an episode or movie would leave Plex), live per-episode
-  progress, an Activity page backed by an append-only audit log, and a practice-mode banner.
+  progress, an Activity page backed by an append-only audit log, and a Dry Run banner.
 - **Automatic mode** is now "Fix automatically" on each movie or show: check, select every missing
   file, review once, remove, then Radarr/Sonarr rescan, monitor and search.
 - **Port** defaults to 33400.
@@ -337,7 +349,7 @@ python -m pytest -q
 
 The suite covers the classification truth table, every refusal of the disk guard (real files, live
 links, paths outside the library roots, symlinked folders escaping into the InfiniDysk mount), the
-Plex allow-list, InfiniDysk lookups, last-version acknowledgement and dry-run having no side
+Plex allow-list, InfiniDysk lookups, last-version acknowledgement and Dry Run having no side
 effects.
 
 ### Link-target stores (InfiniDysk, Torbox, Real-Debrid, local)
@@ -414,7 +426,7 @@ website open in the same browser can't trigger a removal. A call is refused when
 `Sec-Fetch-Site: cross-site` or `same-site` (the latter covers other apps on WEATHERTOP's other ports), or
 its `Origin` names another address; otherwise it needs one of: the app's `X-PUM-Request` header, a JSON
 `Content-Type`, or `Sec-Fetch-Site: same-origin`. A refusal is logged with the header names received. Runs started without the password are recorded in the audit log as
-`lan <ip>` instead of `web`. Removals still go through the review sheet and confirmation, and dry-run
+`lan <ip>` instead of `web`. Removals still go through the review sheet and confirmation, and Dry Run
 rules are unchanged.
 
 Limitations: anyone on the subnet can remove media (guest Wi-Fi too, if it shares the subnet). Don't

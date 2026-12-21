@@ -12,7 +12,7 @@
   const appEl = $("#app");
   const searchMode = appEl.dataset.searchMode || "manual";
 
-  const PRACTICE_KEY = "pum.practice";
+  const DRY_RUN_KEY = "pum.dryRun";
   const LAST_SEEN_KEY = "pum.lastSeenJob";
   const LABELS_KEY = "pum.jobLabels";
   const SORT_KEY = "pum.sort";
@@ -41,7 +41,7 @@
     collapsed: new Set(),                 // season sections folded in "All seasons" ("att:1", "fine:2")
     open: new Set(),                       // expanded episode cards (rating keys)
     selected: new Set(),                   // "rk:mid"
-    practice: true,
+    dryRun: true,
     busy: false,
     stream: null,
     streamJobId: null,
@@ -261,16 +261,16 @@
     }, { passive: false });
   })();
 
-  // ── Practice mode ──────────────────────────────────────────────────
-  function applyPractice() {
-    $("#mode-banner").hidden = !state.practice;
-    $("#practice-toggle").checked = state.practice;
+  // ── Dry Run ────────────────────────────────────────────────────────
+  function applyDryRun() {
+    $("#mode-banner").hidden = !state.dryRun;
+    $("#dry-run-toggle").checked = state.dryRun;
   }
-  $("#practice-toggle").addEventListener("change", (e) => {
-    state.practice = e.target.checked;
-    store.set(PRACTICE_KEY, state.practice);
-    applyPractice();
-    toast(state.practice ? "Practice mode on. Nothing will be removed." : "Practice mode off. Removals are real.");
+  $("#dry-run-toggle").addEventListener("change", (e) => {
+    state.dryRun = e.target.checked;
+    store.set(DRY_RUN_KEY, state.dryRun);
+    applyDryRun();
+    toast(state.dryRun ? "Dry Run on. Nothing will be removed." : "Dry Run off. Removals are real.");
   });
 
   // ── Library ────────────────────────────────────────────────────────
@@ -1047,8 +1047,8 @@
     const show = state.item.item.title;
     $("#rv-title").textContent = `Remove ${plural(n, "missing file")}?`;
     const mode = $("#rv-mode");
-    mode.textContent = state.practice ? "PRACTICE" : "LIVE";
-    mode.className = "tag " + (state.practice ? "tag--practice" : "tag--live");
+    mode.textContent = state.dryRun ? "DRY RUN" : "LIVE";
+    mode.className = "tag " + (state.dryRun ? "tag--dry" : "tag--live");
 
     const row = ({ ep, vers, stays, lostLibs, stayLibs, covered }, leaving) => {
       const title = isMovie ? ep.title : `${show} · S${ep.season} E${ep.index}`;
@@ -1110,8 +1110,8 @@
     const needsAck = !$("#rv-ack-row").hidden;
     const go = $("#rv-go");
     go.disabled = needsAck && !$("#rv-ack").checked;
-    go.textContent = state.practice ? `Practice run (${n})` : `Remove ${plural(n, "file")}`;
-    go.className = "btn " + (state.practice ? "btn--primary" : "btn--danger");
+    go.textContent = state.dryRun ? `Dry Run (${n})` : `Remove ${plural(n, "file")}`;
+    go.className = "btn " + (state.dryRun ? "btn--primary" : "btn--danger");
   }
   $("#rv-ack").addEventListener("change", updateGo);
   $("#rv-cancel").addEventListener("click", () => $("#review").close());
@@ -1139,7 +1139,7 @@
         covered_by: coveredBy,
         refresh: $("#rv-refresh").checked,
         background: $("#rv-bg").checked,
-        redownload, dry_run: state.practice,
+        redownload, dry_run: state.dryRun,
       });
       $("#review").close();
       const labels = {
@@ -1170,7 +1170,7 @@
     labels.items.forEach((it) => cards.set(it.key, { ...it, steps: Object.fromEntries(steps.map((s) => [s, { state: "wait", text: "" }])) }));
     state.progress = { jobId, labels, cards, done: false, fromHealth: labels.fromHealth ?? state.origin === "health" };
     $("#prog-eyebrow").textContent = labels.title || "";
-    $("#prog-title").textContent = `${labels.dryRun ? "Practice run" : "Removing"}: ${plural(cards.size, "missing file")}`;
+    $("#prog-title").textContent = `${labels.dryRun ? "Dry Run" : "Removing"}: ${plural(cards.size, "missing file")}`;
     $("#prog-summary").hidden = true;
     $("#techlog").textContent = "";
     $("#btn-stop").hidden = false;
@@ -1186,7 +1186,7 @@
     const vals = Object.entries(c.steps).filter(([n]) => n !== "arr").map(([, s]) => s);
     if (vals.some((s) => s.state === "error")) return ["error", vals.find((s) => s.state === "error").text || "Failed"];
     if (vals.some((s) => s.state === "skipped")) return ["skipped", vals.find((s) => s.state === "skipped").text || "Skipped"];
-    if (vals.every((s) => s.state === "done")) return ["done", state.progress.labels.dryRun ? "Done (practice)" : "Done"];
+    if (vals.every((s) => s.state === "done")) return ["done", state.progress.labels.dryRun ? "Done (Dry Run)" : "Done"];
     if (vals.some((s) => s.state === "active" || s.state === "done")) return ["active", "Working…"];
     return ["wait", "Waiting"];
   }
@@ -1289,7 +1289,7 @@
     const p = state.progress;
     const box = $("#prog-summary");
     let title, cls = "summary summary--ok";
-    if (s.dry_run) title = `Practice run complete: ${plural(s.removed, "file")} would be removed`;
+    if (s.dry_run) title = `Dry Run complete: ${plural(s.removed, "file")} would be removed`;
     else title = s.removed ? `Removed ${plural(s.removed, "missing file")}` : "Nothing was removed";
     const lines = [];
     if (s.skipped) lines.push(`${plural(s.skipped, "file")} left alone after re-checking.`);
@@ -1305,7 +1305,7 @@
     box.className = cls;
     box.innerHTML = `<span class="summary__title">${esc(title)}</span>${lines.map((l) => `<span class="muted">${esc(l)}</span>`).join("")}`;
     box.hidden = false;
-    $("#prog-title").textContent = s.dry_run ? "Practice run finished" : "Finished";
+    $("#prog-title").textContent = s.dry_run ? "Dry Run finished" : "Finished";
     if (p) {
       // outcomes the stream did not cover (e.g. aborted before an item started)
       (s.outcomes || []).forEach((o) => {
@@ -1577,18 +1577,27 @@
     if (!L) return;
     const sm = L.summary || {};
     const lines = [];
+    const orphans = L.orphans || [];
     lines.push(`${(sm.missing_files || 0).toLocaleString()} missing ${sm.missing_files === 1 ? "file" : "files"} · ${(sm.files || 0).toLocaleString()} files checked in ${plural(L.libraries.length, "library", "libraries")} · ${L.duration_s < 1 ? "under a second" : L.duration_s + " s"}`);
+    if (sm.orphans) lines.push(`${plural(sm.orphans, "broken link")} on disk that Plex no longer lists, in ${plural(orphans.length, "title")} (👻 below)`);
     if (L.cancelled) lines.push("Stopped early: these are partial results.");
     if (L.error) lines.push(L.error);
-    if (sm.unverifiable) lines.push(`${plural(sm.unverifiable, "file")} couldn't be checked (no store configured for where ${sm.unverifiable === 1 ? "it points" : "they point"}, a store that couldn't be reached, or outside your library folders) and ${sm.unverifiable === 1 ? "is" : "are"} not listed.`);
-    const title = sm.titles ? `${plural(sm.titles, "title")} ${sm.titles === 1 ? "has" : "have"} missing files` : "No missing files found";
+    const why = {};
+    (L.stats || []).forEach((st) => Object.entries(st.unverifiable_reasons || {}).forEach(([k, n]) => { why[k] = (why[k] || 0) + n; }));
+    const whyText = Object.entries(why).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([k, n]) => `${n.toLocaleString()} in ${k}`).join(" · ");
+    if (sm.unverifiable) lines.push(`${plural(sm.unverifiable, "file")} couldn't be checked and ${sm.unverifiable === 1 ? "is" : "are"} not listed`
+      + (whyText ? `: ${whyText}` : " (no store configured for where they point, a store that couldn't be reached, or outside your library folders)."));
+    const orphUnver = (L.stats || []).reduce((a, st) => a + (st.orphans_unverifiable || 0), 0);
+    if (orphUnver) lines.push(`${plural(orphUnver, "link")} that Plex doesn't list couldn't be checked either.`);
+    const title = sm.titles ? `${plural(sm.titles, "title")} ${sm.titles === 1 ? "has" : "have"} missing files`
+      : orphans.length ? `${plural(orphans.length, "title")} ${orphans.length === 1 ? "has" : "have"} broken links` : "No missing files found";
     const resolvedList = (sm.resolved_titles || []);
     const stores = Object.values(L.stores || {}).filter((o) => o.links);
     if (stores.length) lines.push("Links per store: " + stores.map((o) =>
       `${o.label}${o.retired ? " (retired)" : ""} ${o.links.toLocaleString()}${o.missing ? `, ${o.missing.toLocaleString()} missing` : ""}`).join(" · "));
     const suspects = stores.filter((o) => o.suspect);
     const box = $("#health-summary");
-    box.className = "summary " + (sm.titles || L.error || L.cancelled ? "summary--warn" : "summary--ok");
+    box.className = "summary " + (sm.titles || orphans.length || L.error || L.cancelled ? "summary--warn" : "summary--ok");
     box.innerHTML = `<span class="summary__title">${esc(title)}</span>` + lines.map((l) => `<span class="muted">${esc(l)}</span>`).join("")
       + suspects.map((o) => {
         const cause = o.source === "webdav" ? `${o.label} was down or its URL or login is wrong`
@@ -1611,23 +1620,25 @@
       requestAnimationFrame(() => $("#health-summary").scrollIntoView({ block: "start" }));
     }
 
-    const libsInRows = [...new Set(L.rows.map((r) => r.library))];
+    const everyRow = L.rows.concat(orphans);
+    const libsInRows = [...new Set(everyRow.map((r) => r.library))];
     if (health.filter !== "all" && !libsInRows.includes(health.filter)) health.filter = "all";
     $("#health-filter").hidden = libsInRows.length < 2;
     $("#health-filter").innerHTML = ["all", ...libsInRows].map((l) => {
-      const n = l === "all" ? L.rows.length : L.rows.filter((r) => r.library === l).length;
+      const n = l === "all" ? everyRow.length : everyRow.filter((r) => r.library === l).length;
       return `<button type="button" class="chip${health.filter === l ? " is-on" : ""}" data-hfilter="${esc(l)}">${l === "all" ? "All" : esc(l)} · ${n}</button>`;
     }).join("");
 
     const rows = L.rows.filter((r) => health.filter === "all" || r.library === health.filter);
     let anyBulk = false, shown = 0;
-    [["good", "#btn-bulk"], ["last", "#btn-bulk-last"]].forEach(([mode, sel]) => {
+    [["good", "#btn-bulk"], ["last", "#btn-bulk-last"], ["orphan", "#btn-bulk-orphan"]].forEach(([mode, sel]) => {
       const n = bulkEligible(mode).length;
       const b = $(sel);
       b.hidden = !n || !!health.following;
+      b.classList.toggle("bulk-row__wide", mode === "orphan" && shown === 2);
       anyBulk = anyBulk || !b.hidden;
       shown += b.hidden ? 0 : 1;
-      b.textContent = `${BULK[mode].icon} Fix ${plural(n, "title")} with ${BULK[mode].label}`;
+      b.textContent = `${BULK[mode].icon} Fix ${plural(n, "title")} ${BULK[mode].label}`;
     });
     $("#bulk-row").hidden = !anyBulk;
     $("#bulk-row").classList.toggle("bulk-row--one", shown === 1);
@@ -1655,31 +1666,46 @@
           ${last ? `<span class="hrow__sub hrow__sub--last">${esc(last)}</span>` : ""}
         </span>
         <svg class="ico ep__chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>`;
+    }).join("") + orphans.filter((t) => health.filter === "all" || t.library === health.filter).map((t) => {
+      const seasons = [...new Set(t.links.flatMap((x) => x.episodes.map((e) => e[0])))].sort((a, b) => a - b);
+      const good = t.links.filter((x) => x.good_copy).length;
+      return `<details class="hrow hrow--orphan"><summary><span class="hrow__text">
+          <span class="hrow__title"><span class="hrow__mark" role="img" aria-label="Not in Plex" title="Plex no longer lists these files; only the broken links are left on disk">👻</span>${esc(t.title)}</span>
+          <span class="hrow__meta"><span class="hrow__lib">${esc(t.library)}</span>${t.year ? esc(t.year) : ""}${t.stores.length ? `<span class="hrow__store">${esc(t.stores.map((n) => L.stores?.[n]?.label || n).join(", "))}</span>` : ""}</span>
+          <span class="hrow__miss">${esc(plural(t.links.length, "broken link"))}${seasons.length ? ` in ${seasons.map((n) => "S" + String(n).padStart(2, "0")).join(", ")}` : ""}</span>
+          <span class="hrow__sub">Not in Plex${good ? ` · ${plural(good, "link")} with a working copy beside ${good === 1 ? "it" : "them"}` : ""}</span>
+        </span><svg class="ico ep__chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></summary>
+        <ul class="hrow__links">${t.links.map((x) => `<li>${esc(baseName(x.path))}<span class="muted">→ ${esc(x.target || "")}</span></li>`).join("")}</ul></details>`;
     }).join("");
   }
   // ── Health: bulk fix of titles that keep a good copy ───────────────
   const BULK = {
-    good: { field: "with_good_copy", icon: "⚠️", label: "Good Copy" },
-    last: { field: "only_copy", icon: "☠️", label: "Last Copy" },
+    good: { field: "with_good_copy", icon: "⚠️", label: "with Good Copy", name: "Good Copy" },
+    last: { field: "only_copy", icon: "☠️", label: "with Last Copy", name: "Last Copy" },
+    orphan: { icon: "👻", label: "Not in Plex", name: "Not in Plex" },
   };
   let bulkMode = "good";
   function bulkEligible(mode = bulkMode) {
     const L = health.latest, f = BULK[mode].field;
+    if (mode === "orphan") return (L?.orphans || []).filter((t) => health.filter === "all" || t.library === health.filter);
     return (L?.rows || []).filter((r) => r[f] && (health.filter === "all" || r.library === health.filter));
   }
   function openBulk(mode) {
     bulkMode = mode;
     const rows = bulkEligible(mode);
     if (!rows.length) return;
-    const last = mode === "last";
+    const last = mode === "last", orphan = mode === "orphan";
     const other = rows.reduce((a, r) => a + ((last ? r.with_good_copy : r.only_copy) || 0), 0);
     const leaving = rows.reduce((a, r) => a + (r.only_copy || 0), 0);
-    $("#bk-title").textContent = `${BULK[mode].icon} Fix ${plural(rows.length, "title")} with ${BULK[mode].label}?`;
+    $("#bk-title").textContent = `${BULK[mode].icon} Fix ${plural(rows.length, "title")} ${BULK[mode].label}?`;
     const tag = $("#bk-mode");
-    tag.textContent = state.practice ? "PRACTICE" : "LIVE";
-    tag.className = "tag " + (state.practice ? "tag--practice" : "tag--live");
+    tag.textContent = state.dryRun ? "DRY RUN" : "LIVE";
+    tag.className = "tag " + (state.dryRun ? "tag--dry" : "tag--live");
     const tail = " It runs in the background, one title at a time; you can leave this screen.";
-    $("#bk-lede").textContent = last
+    $("#bk-lede").textContent = orphan
+      ? "Plex already dropped these files; only the broken links are left on disk. Each link is checked again, then the "
+        + "link itself is deleted. Real files are never touched. Radarr/Sonarr only searches for what has no other working copy in its folder." + tail
+      : last
       ? "Each title is checked again, then the missing files that are the LAST copy Plex has are removed. "
         + "Those movies and episodes leave your library, with their watch history. "
         + (other ? `${plural(other, "episode")} with a good copy ${other === 1 ? "is" : "are"} left for the ⚠️ button.` : "") + tail
@@ -1687,7 +1713,7 @@
         + "movie still has a good copy are removed, so nothing leaves Plex."
         + (other ? ` ${plural(other, "episode")} that would lose ${other === 1 ? "its" : "their"} only copy ${other === 1 ? "is" : "are"} left for the ☠️ button.` : "") + tail;
     const show = rows.slice(0, 8);
-    const count = (r) => r.type === "movie" ? "movie" : plural(last ? r.only_copy : r.with_good_copy, "episode");
+    const count = (r) => orphan ? plural(r.links.length, "link") : r.type === "movie" ? "movie" : plural(last ? r.only_copy : r.with_good_copy, "episode");
     $("#bk-list").innerHTML = show.map((r) => `<li><span>${esc(r.title)}</span><span class="muted">${esc(r.library)} · ${count(r)}</span></li>`).join("")
       + (rows.length > show.length ? `<li class="muted">and ${rows.length - show.length} more</li>` : "");
     const arrs = [...new Set(rows.map((r) => (r.type === "movie" ? "Radarr" : "Sonarr")))].sort();
@@ -1699,7 +1725,7 @@
     const ack = $("#bk-ack");
     $("#bk-ack-row").hidden = !last;
     ack.checked = false;
-    $("#bk-ack-text").textContent = `I understand ${plural(leaving, "movie or episode", "movies and episodes")} will leave Plex${state.practice ? " (practice run: nothing is removed)" : ""}.`;
+    $("#bk-ack-text").textContent = `I understand ${plural(leaving, "movie or episode", "movies and episodes")} will leave Plex${state.dryRun ? " (Dry Run: nothing is removed)" : ""}.`;
     const suspect = Object.entries(health.latest?.stores || {}).filter(([, o]) => o.suspect).map(([n]) => n);
     bulkSuspects = [...new Set(rows.flatMap((r) => (r.stores || []).filter((n) => suspect.includes(n))))];
     const labels = bulkSuspects.map((n) => health.latest.stores[n].label);
@@ -1708,12 +1734,13 @@
     $("#bk-ack2-text").textContent = `I've checked ${labels.join(" and ")} ${labels.length === 1 ? "is" : "are"} working: an unusually large share of ${labels.length === 1 ? "its" : "their"} links look missing.`;
     const go = $("#bk-go");
     go.disabled = last || bulkSuspects.length > 0;
-    go.textContent = state.practice ? `Practice run (${rows.length})` : `Fix ${plural(rows.length, "title")}`;
-    go.className = "btn " + (state.practice ? "btn--primary" : "btn--danger");
+    go.textContent = state.dryRun ? `Dry Run (${rows.length})` : `Fix ${plural(rows.length, "title")}`;
+    go.className = "btn " + (state.dryRun ? "btn--primary" : "btn--danger");
     $("#bulk-dialog").showModal();
   }
   $("#btn-bulk").addEventListener("click", () => openBulk("good"));
   $("#btn-bulk-last").addEventListener("click", () => openBulk("last"));
+  $("#btn-bulk-orphan").addEventListener("click", () => openBulk("orphan"));
   let bulkSuspects = [];
   const bulkAcksOk = () => ($("#bk-ack-row").hidden || $("#bk-ack").checked) && ($("#bk-ack2-row").hidden || $("#bk-ack2").checked);
   $("#bk-ack").addEventListener("change", () => { $("#bk-go").disabled = !bulkAcksOk(); });
@@ -1725,10 +1752,10 @@
     $("#bk-go").disabled = true;
     try {
       const r = await api("/api/health/fix", {
-        titles: rows.map((x) => ({ library: x.library, rating_key: x.rating_key })),
+        titles: rows.map((x) => bulkMode === "orphan" ? { library: x.library, folder: x.folder } : { library: x.library, rating_key: x.rating_key }),
         mode: bulkMode, acknowledge_last_versions: bulkMode === "last" && $("#bk-ack").checked,
         acknowledge_stores: $("#bk-ack2").checked ? bulkSuspects : [],
-        confirmed: true, dry_run: state.practice,
+        confirmed: true, dry_run: state.dryRun,
         redownload: !$("#bk-redownload-row").hidden && $("#bk-redownload").checked,
         refresh: $("#bk-refresh").checked,
         background: $("#bk-bg").checked,
@@ -1751,12 +1778,12 @@
   function followBulk(jobId, total, dryRun) {
     health.following = jobId;
     $("#health-bulk").hidden = false;
-    $("#btn-bulk").hidden = $("#btn-bulk-last").hidden = $("#bulk-row").hidden = true;
+    $("#btn-bulk").hidden = $("#btn-bulk-last").hidden = $("#btn-bulk-orphan").hidden = $("#bulk-row").hidden = true;
     $("#btn-scan").disabled = true;
     $("#btn-bulk-stop").hidden = false;
     $("#btn-bulk-stop").disabled = false;
     $("#btn-bulk-close").hidden = true;
-    $("#bulk-head").textContent = dryRun ? "Practice run…" : "Fixing titles…";
+    $("#bulk-head").textContent = dryRun ? "Dry Run…" : "Fixing titles…";
     let runMode = bulkMode, runTitles = [];
     const draw = (ev) => {
       if (ev.mode) runMode = ev.mode;
@@ -1768,7 +1795,7 @@
       bulkView.text = ""; bulkView.since = ev.phase === "working" ? Date.now() : null;
       $("#bulk-current").textContent = ev.phase === "arr" ? `Asking ${ev.arr_name || "Radarr/Sonarr"}…`
         : ev.phase === "working" ? bulkView.title : (ev.done >= ev.total ? "All titles done" : "");
-      const bits = [`${plural(ev.removed, "file")} ${dryRun ? "would be removed" : "removed"}`];
+      const bits = [`${plural(ev.removed, runMode === "orphan" ? "broken link" : "file")} ${dryRun ? "would be removed" : "removed"}`];
       if (ev.skipped) bits.push(`${ev.skipped} left alone after re-checking`);
       if (ev.left_other) bits.push(ev.mode === "last"
         ? `${plural(ev.left_other, "file")} with a good copy left for ⚠️`
@@ -1796,7 +1823,7 @@
       // button's titles included), with a note of what was done at the top.
       const head = $("#bulk-head").textContent;
       health.lastRun = {
-        title: `${BULK[runMode]?.icon || ""} ${BULK[runMode]?.label || "Bulk"} fix: ${head.toLowerCase()}`.trim(),
+        title: `${BULK[runMode]?.icon || ""} ${BULK[runMode]?.name || "Bulk"} fix: ${head.replace(/^(Finished|Stopped)/, (w) => w.toLowerCase())}`.trim(),
         text: $("#bulk-stats").textContent,
         titles: runTitles,
         warn: /stopped/i.test(head) || /error/i.test($("#bulk-stats").textContent),
@@ -1812,7 +1839,7 @@
       es.addEventListener("bulk_progress", (e) => {
         track(e);
         const ev = JSON.parse(e.data);
-        if (dryRun !== ev.dry_run) { dryRun = ev.dry_run; $("#bulk-head").textContent = dryRun ? "Practice run…" : "Fixing titles…"; }
+        if (dryRun !== ev.dry_run) { dryRun = ev.dry_run; $("#bulk-head").textContent = dryRun ? "Dry Run…" : "Fixing titles…"; }
         draw(ev);
         if (ev.phase === "done" && !dryRun) refreshList();     // watch fixed titles drop off
       });
@@ -1829,7 +1856,7 @@
         dryRun = s.dry_run;
         runTitles = (s.titles || []).map((t) => ({ ...t, dry_run: s.dry_run }));
         draw({ ...s, phase: "" });
-        $("#bulk-head").textContent = s.stopped ? "Stopped" : (s.dry_run ? "Practice run finished" : "Finished");
+        $("#bulk-head").textContent = s.stopped ? "Stopped" : (s.dry_run ? "Dry Run finished" : "Finished");
         const extra = [];
         if (!s.dry_run && s.fixed_titles) extra.push(`${plural(s.fixed_titles, "title")} fixed and off the list.`);
         if (s.timed_out && s.timed_out.length) extra.push(`Plex didn't answer in time for ${s.timed_out.join(", ")}; left alone, try ${s.timed_out.length === 1 ? "it" : "them"} individually later.`);
@@ -2003,6 +2030,7 @@
     const r = f.plex_result || "";
     if (f.error) return `Failed: ${f.error}`;
     if (r === "deleted") return "Removed";
+    if (r === "link removed (not in Plex)") return "Broken link removed (not in Plex)";
     if (r.startsWith("DRY")) return "Would remove";
     if (r.startsWith("skipped")) return `Left alone: ${r.replace(/^skipped:\s*/, "")}`;
     return r;
@@ -2032,11 +2060,11 @@
     const files = entries.filter((e) => e.plex_result !== "arr follow-up");
     const arr = entries.filter((e) => e.plex_result === "arr follow-up");
     const dry = files.length && files.every((e) => e.dry_run);
-    const removedF = files.filter((e) => e.plex_result === "deleted");
+    const removedF = files.filter((e) => e.plex_result === "deleted" || e.plex_result === "link removed (not in Plex)");
     const wouldF = files.filter((e) => (e.plex_result || "").startsWith("DRY"));
     const skipped = files.filter((e) => (e.plex_result || "").startsWith("skipped")).length;
     const errors = files.filter((e) => e.error).length;
-    const kind = dry ? "practice" : removedF.length ? "removed" : "skipped";
+    const kind = dry ? "dry" : removedF.length ? "removed" : "skipped";
     const names = [...new Set(files.map((e) => showName(e.item_title)).filter(Boolean))];
     const title = names.length > 1 ? `${names[0]} and ${plural(names.length - 1, "other")}` : (names[0] || "Removal");
     const byLib = (list) => {
@@ -2047,7 +2075,7 @@
         ? ` (${libs.map((l) => `${counts[l]} from ${l}`).join(", ")})` : "";
     };
     const bits = [];
-    if (dry) bits.push(`Practice run: would remove ${plural(wouldF.length, "missing file")}${byLib(wouldF)}.`);
+    if (dry) bits.push(`Dry Run: would remove ${plural(wouldF.length, "missing file")}${byLib(wouldF)}.`);
     else if (removedF.length) bits.push(`Removed ${plural(removedF.length, "missing file")}${byLib(removedF)}.`);
     if (skipped) bits.push(`Left ${plural(skipped, "file")} alone after re-checking.`);
     if (errors) bits.push(`${plural(errors, "error")}.`);
@@ -2261,10 +2289,10 @@
   });
 
   // ── Boot ───────────────────────────────────────────────────────────
-  state.practice = store.get(PRACTICE_KEY, appEl.dataset.defaultDryRun !== "false");
+  state.dryRun = store.get(DRY_RUN_KEY, appEl.dataset.defaultDryRun !== "false");
   state.sort = SORTS[store.get(SORT_KEY, "title-asc")] ? store.get(SORT_KEY, "title-asc") : "title-asc";
   syncSort();
-  applyPractice();
+  applyDryRun();
   renderTypeChips();
   if (!history.state?.pum) {
     const h = hereHash();
