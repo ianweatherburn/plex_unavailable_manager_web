@@ -431,3 +431,13 @@ rules are unchanged.
 
 Limitations: anyone on the subnet can remove media (guest Wi-Fi too, if it shares the subnet). Don't
 put the app behind a reverse proxy while this is on unless the proxy has its own login.
+
+## Licence
+
+Copyright (C) 2026 Ian Weatherburn.
+
+Plex Unavailable Manager is free software under the [GNU Affero General Public License v3.0](LICENSE). You can use,
+change and share it. If you share a changed version, or let others use one over a network, you must offer them its
+source code under the same licence. By contributing, you agree that your contribution is licensed under the same terms.
+
+Plex Unavailable Manager is not affiliated with Plex, Radarr or Sonarr. Their names and logos belong to their owners.
