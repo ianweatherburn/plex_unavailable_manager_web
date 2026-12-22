@@ -188,8 +188,10 @@ class Config:
         }
 
         # Web-specific
-        # TMDB Search (artwork app): when set, a title's page gets an "Artwork" link to it.
-        self._tmdb_search_url = os.environ.get("TMDB_SEARCH_URL", "").strip().rstrip("/")
+        # Arya (artwork app): when set, a title's page gets an "Artwork" link to it.
+        # TMDB_SEARCH_URL is this setting's old name and still works if ARYA_URL is empty.
+        self._arya_url = (os.environ.get("ARYA_URL", "").strip()
+                          or os.environ.get("TMDB_SEARCH_URL", "").strip()).rstrip("/")
         self._app_name = os.environ.get("APP_NAME", "Plex Unavailable Manager").strip() \
             or "Plex Unavailable Manager"
         self._app_password = os.environ.get("APP_PASSWORD", "")
@@ -407,10 +409,10 @@ class Config:
 
     # ── Web ───────────────────────────────────────────────────────────
     @property
-    def tmdb_search_url(self) -> str:
-        """TMDB Search's address (e.g. http://192.168.0.151:9292), or "" for no Artwork link.
+    def arya_url(self) -> str:
+        """Arya's address (e.g. http://192.168.1.10:9292), or "" for no Artwork link.
         Only http(s) addresses are used."""
-        url = self._tmdb_search_url
+        url = self._arya_url
         return url if url.lower().startswith(("http://", "https://")) else ""
 
     @property

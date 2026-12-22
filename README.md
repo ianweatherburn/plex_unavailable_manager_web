@@ -65,14 +65,15 @@ applies to every device; you can still flip the switch for a single run.
 
 ---
 
-## Artwork (TMDB Search)
+## Artwork (Arya)
 
-Set `TMDB_SEARCH_URL` in `.env` (e.g. `http://192.168.0.151:9292`) and each title's page gets an
-**Artwork** button that opens the same title in TMDB Search, the artwork app, which looks it up by
-its Plex ratingKey (`/?plex=<ratingKey>`). TMDB Search links back the other way: set *Settings →
+Set `ARYA_URL` in `.env` (e.g. `http://192.168.1.10:9292`) and each title's page gets an
+**Artwork** button that opens the same title in [Arya](https://github.com/ianweatherburn/arya), the artwork app, which looks it up by
+its Plex ratingKey (`/?plex=<ratingKey>`). Arya links back the other way: set *Settings →
 Connections → Plex Unavailable Manager* there to this app's address and its movie and show results
 get a **Check files** button that opens `#item/<ratingKeys>` here. Both open in the same window; on
 an iPhone home-screen app the other app opens in a Safari sheet, and **Done** returns.
+(`TMDB_SEARCH_URL`, the old name of this setting, still works.)
 
 ## Safety rules
 

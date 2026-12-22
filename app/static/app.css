@@ -202,7 +202,7 @@ a:hover { color: var(--accent-hi); }
 .item-body { padding: 58px 16px 120px; max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
 .item-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .item-actions .btn { padding: 0 10px; font-size: 14px; white-space: nowrap; }
-/* Artwork link (TMDB_SEARCH_URL): its own row on phones, beside the others on desktop. */
+/* Artwork link (ARYA_URL): its own row on phones, beside the others on desktop. */
 .item-actions__artwork { grid-column: 1 / -1; text-decoration: none; }
 .item-actions__artwork[hidden] { display: none; }
 /* "Return to Search" is desktop only: phones use the hero "<" and the Search tab. */

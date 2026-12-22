@@ -179,7 +179,7 @@ async def index(request: Request):
         "plex_url": config.plex_url,
         "version": __version__,
         "app_name": config.app_name,
-        "tmdb_search_url": config.tmdb_search_url,
+        "arya_url": config.arya_url,
         "access": _access_info(request),
     })
 

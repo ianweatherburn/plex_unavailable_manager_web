@@ -651,16 +651,16 @@
     else { art.hidden = true; art.removeAttribute("src"); }
   }
 
-  // "Artwork": open the title in TMDB Search (TMDB_SEARCH_URL), which looks it up by its Plex
+  // "Artwork": open the title in Arya (ARYA_URL), which looks it up by its Plex
   // ratingKey (/?plex=<key>). Same window: on an iPhone home-screen app it opens in a Safari
   // sheet with Done, which returns here.
-  const tmdbSearchUrl = (appEl.dataset.tmdbSearchUrl || "").replace(/\/+$/, "");
+  const aryaUrl = (appEl.dataset.aryaUrl || "").replace(/\/+$/, "");
   function syncArtworkLink(key) {
     const a = $("#btn-artwork");
     if (!a) return;
     const first = String(key || "").split(",")[0];
-    a.hidden = !tmdbSearchUrl || !first;
-    if (!a.hidden) a.href = `${tmdbSearchUrl}/?plex=${encodeURIComponent(first)}`;
+    a.hidden = !aryaUrl || !first;
+    if (!a.hidden) a.href = `${aryaUrl}/?plex=${encodeURIComponent(first)}`;
   }
 
   function openItem(key) {
